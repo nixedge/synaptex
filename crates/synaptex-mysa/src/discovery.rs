@@ -28,7 +28,10 @@ pub async fn discover_devices(
 
     let mut results = Vec::new();
     for dev in raw_devs {
-        let device_id  = device_id_for(&dev.id);
+        // Normalize to lowercase hex without colons — this is the "safe_id" form
+        // used in MQTT topic paths (/v1/dev/{safe_id}/out).
+        let mysa_id = dev.id.replace(':', "").to_lowercase();
+        let device_id  = device_id_for(&mysa_id);
         // Setpoint range is not returned by the device-list endpoint; use
         // hardware defaults (5–30 °C, expressed in tenths).
         let min_sp: u16 = 50;
@@ -47,7 +50,7 @@ pub async fn discover_devices(
 
         let cfg = MysaConfig {
             device_id,
-            mysa_id:      dev.id,
+            mysa_id,
             name:         dev.name,
             model:        dev.model,
             min_setpoint: min_sp,
