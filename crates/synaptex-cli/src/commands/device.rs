@@ -220,6 +220,20 @@ pub enum DeviceCmd {
 
     /// Import all Tuya Cloud devices found on the local network.
     Import,
+
+    /// Assign a cloud-discovered device's stable ID to a physical MAC address.
+    ///
+    /// Use this when a Mysa thermostat's cloud ID (derived by hashing the
+    /// Mysa device MAC) doesn't match the MAC seen by DHCP.  After the merge
+    /// the device is re-keyed in sled and the live plugin restarted.
+    AssignMac {
+        /// Current device ID (cloud-derived MAC, e.g. "72:9C:7C:FB:FC:58").
+        #[arg(long, value_name = "MAC")]
+        mac: String,
+        /// Physical MAC address observed by DHCP (e.g. "A4:CF:12:19:25:A0").
+        #[arg(long, value_name = "PHYSICAL_MAC")]
+        physical_mac: String,
+    },
 }
 
 // ─── Dispatch ────────────────────────────────────────────────────────────────
@@ -250,6 +264,8 @@ pub async fn run(cmd: DeviceCmd, http_url: &str, api_key: Option<&str>) -> Resul
             register_managed(mac, name, kind, ip, managed_ip, http_url, api_key).await,
         DeviceCmd::Import =>
             import(http_url, api_key).await,
+        DeviceCmd::AssignMac { mac, physical_mac } =>
+            assign_mac(mac, physical_mac, http_url, api_key).await,
     }
 }
 
@@ -847,6 +863,28 @@ async fn register_managed(
     let r: serde_json::Value = resp.json().await?;
     println!("mac:        {}", r["mac"].as_str().unwrap_or(""));
     println!("managed_ip: {}", r["managed_ip"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+async fn assign_mac(
+    mac:          String,
+    physical_mac: String,
+    http_url:     &str,
+    api_key:      Option<&str>,
+) -> Result<()> {
+    let body = serde_json::json!({ "physical_mac": physical_mac });
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{http_url}/api/v1/devices/{mac}/assign-mac"))
+        .json(&body);
+    if let Some(key) = api_key {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+    let resp = req.send().await.context("POST /api/v1/devices/:mac/assign-mac")?;
+    if !resp.status().is_success() {
+        bail!("assign-mac failed ({}): {}", resp.status(), resp.text().await?);
+    }
+    println!("device re-keyed: {} → {}", mac, physical_mac);
     Ok(())
 }
 

@@ -443,3 +443,85 @@ pub async fn device_command(
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+// ─── Assign physical MAC ──────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct AssignMacBody {
+    /// The physical MAC address to use as the device's new stable ID
+    /// (e.g. "A4:CF:12:19:25:A0").
+    pub physical_mac: String,
+}
+
+/// `POST /devices/:mac/assign-mac`
+///
+/// Re-keys a cloud-discovered device (e.g. Mysa) from its derived ID to the
+/// physical MAC seen by DHCP, and removes any router-discovered stub for that
+/// MAC.  The live plugin is restarted under the new ID.
+pub async fn assign_mac(
+    State(state): State<AppState>,
+    Path(mac):    Path<String>,
+    Json(body):   Json<AssignMacBody>,
+) -> ApiResult<StatusCode> {
+    let old_id = DeviceId::from_mac_str(&mac)
+        .map_err(|e| ApiError::bad_request(e))?;
+    let new_id = DeviceId::from_mac_str(&body.physical_mac)
+        .map_err(|e| ApiError::bad_request(e))?;
+
+    if old_id == new_id {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    // Load the existing device info and config — must be a Mysa device.
+    let mut info: DeviceInfo = db::get(&state.trees.registry, &old_id)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("device {mac} not found")))?;
+
+    let plugin_cfg = db::load_plugin_config(&state.trees, &old_id)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("no plugin config for {mac}")))?;
+
+    let mut mysa_cfg = match plugin_cfg {
+        PluginConfig::Mysa(m) => m,
+        _ => return Err(ApiError::bad_request("assign-mac is only supported for Mysa cloud devices")),
+    };
+
+    // Remove any stub that may exist at the new (physical) ID.
+    let _ = state.trees.registry.remove(new_id.0)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let _ = state.trees.configs.remove(new_id.0)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    state.cache.remove(&new_id);
+    state.registry.deregister(&new_id).await;
+
+    // Remove old sled entries.
+    let _ = state.trees.registry.remove(old_id.0)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let _ = state.trees.configs.remove(old_id.0)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    // Re-save under the new ID.
+    info.id          = new_id;
+    mysa_cfg.device_id = new_id;
+
+    db::register_device(&state.trees, &info)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    db::save_plugin_config(&state.trees, &new_id, &PluginConfig::Mysa(mysa_cfg.clone()))
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    // Stop the old live plugin.
+    state.registry.deregister(&old_id).await;
+
+    // Restart under new ID if the account is available.
+    if let Some(account) = &state.mysa_account {
+        account.add_device(mysa_cfg.mysa_id.clone(), new_id);
+        let plugin = synaptex_mysa::MysaPlugin::new(info, mysa_cfg, account.clone());
+        state.registry.register(Arc::new(plugin));
+        tracing::info!(old = %old_id, new = %new_id, "mysa: device re-keyed to physical MAC");
+    } else {
+        tracing::warn!(old = %old_id, new = %new_id,
+            "mysa: device re-keyed in sled but account not live — restart daemon to reload");
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}

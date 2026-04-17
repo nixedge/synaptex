@@ -23,6 +23,8 @@ use crate::{
     router_client::{RouterClientConfig, RouterDiscoveredDevice},
 };
 
+use synaptex_mysa::MysaAccount;
+
 use handlers::{config, devices, events, groups, hubs, pairing, rooms, routines, router};
 
 // ─── Shared application state ────────────────────────────────────────────────
@@ -43,6 +45,9 @@ pub struct AppState {
     /// Protocol version strings broadcast by the router, keyed by Tuya device ID.
     /// Shared with TuyaPlugin instances so they skip probing.
     pub version_hints:      Arc<DashMap<String, String>>,
+    /// Shared Mysa cloud account, if one is configured.  Used by the
+    /// assign-mac handler to reconstruct the live plugin after a re-key.
+    pub mysa_account:       Option<Arc<MysaAccount>>,
 }
 
 // ─── Router factory ──────────────────────────────────────────────────────────
@@ -72,6 +77,7 @@ fn api_router(state: AppState) -> Router {
         .route("/devices/:mac",      get(devices::get_device).patch(devices::patch_device).delete(devices::unregister_device))
         .route("/devices/:mac/command",      post(devices::device_command))
         .route("/devices/:mac/debug-config", get(devices::device_debug_config))
+        .route("/devices/:mac/assign-mac",   post(devices::assign_mac))
         // Groups
         .route("/groups",            get(groups::list_groups).post(groups::create_group))
         .route("/groups/:mac",       patch(groups::patch_group).delete(groups::delete_group))
