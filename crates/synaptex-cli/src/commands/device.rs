@@ -221,13 +221,16 @@ pub enum DeviceCmd {
     /// Import all Tuya Cloud devices found on the local network.
     Import,
 
-    /// Assign a cloud-discovered device's stable ID to a physical MAC address.
+    /// Link a cloud-discovered device to its physical hardware MAC address.
     ///
-    /// Use this when a Mysa thermostat's cloud ID (derived by hashing the
-    /// Mysa device MAC) doesn't match the MAC seen by DHCP.  After the merge
-    /// the device is re-keyed in sled and the live plugin restarted.
+    /// Cloud devices (e.g. Mysa) are registered with a derived device ID that
+    /// may not match the MAC visible to DHCP.  This command stores the physical
+    /// MAC in the device config, tells the router to reserve a managed IP for
+    /// it, and removes any DHCP-discovered stub at that MAC.
+    ///
+    /// The cloud-derived device ID is unchanged — sync continues to work.
     AssignMac {
-        /// Current device ID (cloud-derived MAC, e.g. "72:9C:7C:FB:FC:58").
+        /// Cloud-derived device ID (e.g. "72:9C:7C:FB:FC:58").
         #[arg(long, value_name = "MAC")]
         mac: String,
         /// Physical MAC address observed by DHCP (e.g. "A4:CF:12:19:25:A0").

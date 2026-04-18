@@ -23,8 +23,6 @@ use crate::{
     router_client::{RouterClientConfig, RouterDiscoveredDevice},
 };
 
-use synaptex_mysa::MysaAccount;
-
 use handlers::{config, devices, events, groups, hubs, pairing, rooms, routines, router};
 
 // ─── Shared application state ────────────────────────────────────────────────
@@ -45,9 +43,6 @@ pub struct AppState {
     /// Protocol version strings broadcast by the router, keyed by Tuya device ID.
     /// Shared with TuyaPlugin instances so they skip probing.
     pub version_hints:      Arc<DashMap<String, String>>,
-    /// Shared Mysa cloud account, if one is configured.  Used by the
-    /// assign-mac handler to reconstruct the live plugin after a re-key.
-    pub mysa_account:       Option<Arc<MysaAccount>>,
 }
 
 // ─── Router factory ──────────────────────────────────────────────────────────

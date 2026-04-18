@@ -16,6 +16,7 @@ pub struct MysaConfig {
     /// Stable synaptex device ID derived from SHA-256(mysa_id)[0..6] with LA bit.
     pub device_id:    DeviceId,
     /// Lowercase MAC address with no colons (e.g. "aabbcc112233").
+    /// Used as the MQTT topic identifier — never changes after discovery.
     pub mysa_id:      String,
     pub name:         String,
     /// Device model string, e.g. "BB-V1-0".
@@ -24,6 +25,13 @@ pub struct MysaConfig {
     pub min_setpoint: u16,
     /// Maximum setpoint in tenths of °C (e.g. 300 = 30.0°C).
     pub max_setpoint: u16,
+    /// Physical hardware MAC seen by DHCP, set via `device assign-mac`.
+    /// None until the user links the cloud device to its physical MAC.
+    #[serde(default)]
+    pub hardware_mac: Option<DeviceId>,
+    /// Router-allocated managed IP, set when hardware_mac is assigned.
+    #[serde(default)]
+    pub managed_ip:   Option<String>,
 }
 
 // ─── Hot-cache state ─────────────────────────────────────────────────────────

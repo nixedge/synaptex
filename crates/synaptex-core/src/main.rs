@@ -193,46 +193,41 @@ async fn main() -> Result<()> {
     }
 
     // ── Mysa cloud account + plugins ────────────────────────────────────────
-    let mysa_account: Option<Arc<MysaAccount>> =
-        if let Some(mysa_acct_cfg) = db::get_mysa_account_config(&trees)
-            .context("load Mysa account config")?
-        {
-            let account = MysaAccount::new(
-                mysa_acct_cfg.username,
-                mysa_acct_cfg.password,
-                bus_tx.clone(),
-            );
-            account.start_mqtt_worker();
+    if let Some(mysa_acct_cfg) = db::get_mysa_account_config(&trees)
+        .context("load Mysa account config")?
+    {
+        let account = MysaAccount::new(
+            mysa_acct_cfg.username,
+            mysa_acct_cfg.password,
+            bus_tx.clone(),
+        );
+        account.start_mqtt_worker();
 
-            for cfg in &mysa_device_configs {
-                let info = match db::get(&trees.registry, &cfg.device_id)
-                    .context("read mysa device info")?
-                {
-                    Some(info) => info,
-                    None => {
-                        tracing::warn!(
-                            device = %cfg.device_id,
-                            "mysa config found but no registry entry — skipping"
-                        );
-                        continue;
-                    }
-                };
-                account.add_device(cfg.mysa_id.clone(), cfg.device_id);
-                registry.register(Arc::new(MysaPlugin::new(info, cfg.clone(), account.clone())));
-            }
-            info!(loaded = mysa_device_configs.len(), "mysa plugins loaded");
+        for cfg in &mysa_device_configs {
+            let info = match db::get(&trees.registry, &cfg.device_id)
+                .context("read mysa device info")?
+            {
+                Some(info) => info,
+                None => {
+                    tracing::warn!(
+                        device = %cfg.device_id,
+                        "mysa config found but no registry entry — skipping"
+                    );
+                    continue;
+                }
+            };
+            account.add_device(cfg.mysa_id.clone(), cfg.device_id);
+            registry.register(Arc::new(MysaPlugin::new(info, cfg.clone(), account.clone())));
+        }
+        info!(loaded = mysa_device_configs.len(), "mysa plugins loaded");
 
-            // Background sync to discover any new devices added since last run.
-            let (t, r) = (trees.clone(), registry.clone());
-            let acct = account.clone();
-            tokio::spawn(async move {
-                mysa_sync::sync_account(acct, t, r).await;
-            });
-
-            Some(account)
-        } else {
-            None
-        };
+        // Background sync to discover any new devices added since last run.
+        let (t, r) = (trees.clone(), registry.clone());
+        let acct = account.clone();
+        tokio::spawn(async move {
+            mysa_sync::sync_account(acct, t, r).await;
+        });
+    }
 
     // ── Routine runner + cron tasks ──────────────────────────────────────────
     let routine_runner = Arc::new(routine::RoutineRunner::new());
@@ -279,7 +274,6 @@ async fn main() -> Result<()> {
         router_devices,
         router_client_cfg,
         version_hints,
-        mysa_account,
     };
     let http_addr = std::net::SocketAddr::from(([0, 0, 0, 0], args.http_port));
     let tcp = tokio::net::TcpListener::bind(http_addr)

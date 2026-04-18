@@ -55,6 +55,8 @@ pub async fn discover_devices(
             model:        dev.model,
             min_setpoint: min_sp,
             max_setpoint: max_sp,
+            hardware_mac: None,
+            managed_ip:   None,
         };
 
         results.push((info, cfg));
