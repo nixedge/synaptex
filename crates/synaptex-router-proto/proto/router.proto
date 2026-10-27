@@ -6,6 +6,7 @@ package synaptex.router.v1;
 service RouterService {
     // Health / introspection
     rpc GetStatus(StatusRequest) returns (StatusResponse);
+    rpc ListManagedDevices(Empty) returns (ManagedDeviceList);
 
     // Device discovery — streams events to core as devices announce on the LAN.
     // Core calls this once; the router keeps the stream open and pushes devices
@@ -39,6 +40,26 @@ message Ack {
 // ─── Status ───────────────────────────────────────────────────────────────────
 
 message StatusRequest {}
+
+message ManagedDevice {
+    string device_id = 1;
+    string name = 2;
+    string kind = 3;
+    string mac = 4;
+    string observed_ip = 5;
+    string managed_ip = 6;
+    string firmware = 7;
+    repeated string capabilities = 8;
+    string reservation_state = 9;
+    string firewall_state = 10;
+    string dns_name = 11;
+    string dns_state = 12;
+    string connectivity = 13;
+    string isolation_scope = 14;
+    string network_policy = 15;
+}
+
+message ManagedDeviceList { repeated ManagedDevice devices = 1; }
 
 message StatusResponse {
     bool   discovery_active          = 1;
@@ -82,7 +103,7 @@ message DhcpReservationList {
 message RegisterDeviceRequest {
     string mac        = 1;   // "AA:BB:CC:DD:EE:FF" — required
     string ip         = 2;   // currently observed IP (optional; empty = unknown)
-    string kind       = 3;   // "bond" | "matter" | "other"
+    string kind       = 3;   // Existing kinds, or "3d-printer" for a declaratively configured printer.
     string bond_id    = 4;   // Bond hub serial number (bondid from /v2/sys/version)
     string bond_token = 5;   // Bond local API token (BOND-Token header value)
     string managed_ip = 6;   // pin to a specific managed IP (optional; empty = auto-allocate)

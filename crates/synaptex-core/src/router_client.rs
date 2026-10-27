@@ -107,6 +107,11 @@ impl RouterClient {
         Ok(resp)
     }
 
+    pub async fn list_managed_devices(&mut self) -> Result<Vec<synaptex_router_proto::ManagedDevice>> {
+        Ok(self.inner.list_managed_devices(synaptex_router_proto::Empty {})
+            .await.context("ListManagedDevices RPC")?.into_inner().devices)
+    }
+
     #[allow(dead_code)]
     pub async fn upsert_firewall_rule(
         &mut self,

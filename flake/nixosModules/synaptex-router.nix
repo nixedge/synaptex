@@ -132,6 +132,18 @@
             description = "Open the gRPC port in the firewall.";
           };
 
+          printerConfig = lib.mkOption {
+            type = lib.types.nullOr lib.types.path;
+            default = null;
+            description = ''
+              Validated managed-printer JSON configuration. Enables atomic printer
+              nftables policy and IPv6 MAC isolation (Linux 5.16+). See
+              docs/managed-printers.md before deployment. The existing resolver
+              must consume /run/synaptex-router/printers.hosts, and AP/switch
+              isolation must be verified separately. Contains no credentials.
+            '';
+          };
+
           logLevel = lib.mkOption {
             type = lib.types.str;
             default = "info";
@@ -172,6 +184,10 @@
             {
               assertion = cfg.keaSocket == null || cfg.keaIotRelay != [];
               message = "services.synaptex-router: keaIotRelay must be set when keaSocket is configured.";
+            }
+            {
+              assertion = cfg.printerConfig == null || (cfg.keaSocket != null && cfg.keaSubnetId > 0 && config.networking.nftables.enable);
+              message = "services.synaptex-router: printerConfig requires Kea socket/subnet ID and networking.nftables.enable.";
             }
           ];
 
@@ -220,7 +236,9 @@
           systemd.services.synaptex-router = {
             description = "Synaptex router daemon";
             wantedBy = ["multi-user.target"];
-            after = ["network.target" "kea-dhcp4.service"];
+            after = ["network-online.target" "kea-dhcp4.service" "nftables.service"];
+            wants = ["network-online.target"];
+            path = lib.optionals (cfg.printerConfig != null) [pkgs.nftables];
 
             serviceConfig = let
               stateDir = "/var/lib/synaptex-router";
@@ -255,6 +273,9 @@
                 ++ lib.optionals (cfg.keaSocket != null && cfg.keaSubnetId != 0) [
                   "--kea-subnet-id ${toString cfg.keaSubnetId}"
                 ]
+                ++ lib.optionals (cfg.printerConfig != null) [
+                  "--printer-config ${lib.escapeShellArg (toString cfg.printerConfig)}"
+                ]
               );
 
               Environment = ["RUST_LOG=${cfg.logLevel}"];
@@ -272,8 +293,8 @@
               RestartSec = "5s";
 
               # Needs CAP_NET_RAW for SO_BINDTODEVICE and raw UDP.
-              AmbientCapabilities = ["CAP_NET_RAW"];
-              CapabilityBoundingSet = ["CAP_NET_RAW"];
+              AmbientCapabilities = ["CAP_NET_RAW"] ++ lib.optionals (cfg.printerConfig != null) ["CAP_NET_ADMIN"];
+              CapabilityBoundingSet = ["CAP_NET_RAW"] ++ lib.optionals (cfg.printerConfig != null) ["CAP_NET_ADMIN"];
 
               # Hardening
               NoNewPrivileges = true;
@@ -284,7 +305,7 @@
               ProtectKernelModules = true;
               ProtectControlGroups = true;
               # AF_UNIX needed for the kea hook classification/cmd socket.
-              RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
+              RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"] ++ lib.optionals (cfg.printerConfig != null) ["AF_NETLINK"];
               LockPersonality = true;
               RestrictRealtime = true;
               SystemCallFilter = ["@system-service" "@network-io"];

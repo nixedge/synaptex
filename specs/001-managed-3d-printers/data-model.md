@@ -1,0 +1,9 @@
+# Data model and contracts
+
+`DeviceKind::Printer3d { name, firmware, capabilities }` is appended after Other, preserving old postcard discriminants. Capabilities are independent booleans, default false. RouterDevice retains its original wire/storage shape. UUID is stable by MAC; managed_ip is authoritative; ip is observed/informational.
+
+Printer configuration JSON contains IoT interface, router IPv4, existing local domain, excluded managed IPv4 addresses (all external static reservations and dynamic-pool addresses), and printer entries. Printing/admin IPv4 CIDR lists remain distinct. Optional native Anycubic candidate capability is explicitly gated on deployment verification. Invalid or duplicate identity, names, network membership, or unsafe syntax is rejected before application.
+
+Additive `ListManagedDevices(Empty)` gRPC returns identity, name/type, observed and reserved addresses, firmware/capabilities, reservation state, firewall state, DNS export/name, connectivity evidence, and isolation scope. Existing discovery protocol remains unchanged. Existing `RegisterDevice` recognizes the type but only returns an already-configured printer: isolated configuration must precede a successful registration. REST `/api/v1/router/devices` obtains this inventory when router integration exists; legacy cache remains a fallback only when no router is configured, not when its RPC fails.
+
+DNS export uses `reserved-ip name.domain name` records. Deployment consumes this through its existing DNS provider. A successful export is not proof of resolver loading. Firewall applied state is verified from owned live table presence, not the generic stub or NetPolicy enum. Kea named reservation synchronization and errors are logged; status must label unconfirmed reservation application accurately.

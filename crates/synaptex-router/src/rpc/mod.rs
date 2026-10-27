@@ -8,7 +8,7 @@ use synaptex_router_proto::{
     router_service_server::RouterService,
     Ack, DhcpReservation, DhcpReservationList, DiscoveredDevice, DiscoveryRequest,
     Empty, FirewallRule, FirewallRuleList, MacAddress, RegisterDeviceRequest,
-    RegisterDeviceResponse, RuleId, StatusRequest, StatusResponse,
+    RegisterDeviceResponse, RuleId, StatusRequest, StatusResponse, ManagedDevice, ManagedDeviceList,
 };
 
 use crate::{db::{DeviceKind, NetPolicy, RouterDb, RouterDevice}, dhcp::KeaClient, firewall};
@@ -37,12 +37,59 @@ pub struct RouterServiceImpl {
     pub db:           Arc<RouterDb>,
     /// Kea control client — None when --kea-ctrl-socket is not configured.
     pub kea:          Option<Arc<KeaClient>>,
+    pub printers:     Option<Arc<crate::printer::Runtime>>,
 }
 
 type BoxStream<T> = Pin<Box<dyn futures_core::Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 #[tonic::async_trait]
 impl RouterService for RouterServiceImpl {
+    async fn list_managed_devices(&self, _req: Request<Empty>) -> Result<Response<ManagedDeviceList>, Status> {
+        let devices = self.db.list_all().map_err(|e| Status::internal(e.to_string()))?;
+        let firewall_current = match &self.printers {
+            Some(runtime) => runtime.firewall_current().await,
+            None => false,
+        };
+        let mut inventory = vec![];
+        for d in devices {
+            let mut item = ManagedDevice {
+                device_id: d.device_id.clone(), mac: d.mac.clone(), observed_ip: d.ip.clone(),
+                managed_ip: d.managed_ip.clone().unwrap_or_default(),
+                connectivity: "unknown (no fresh reachability evidence)".into(),
+                reservation_state: "unconfirmed".into(),
+                firewall_state: "not assessed".into(),
+                ..Default::default()
+            };
+            if let DeviceKind::Printer3d { name, firmware, capabilities } = &d.kind {
+                item.kind = "3d-printer".into();
+                item.network_policy = "isolated-local-only; internet blocked; updates via USB".into();
+                item.name = name.clone();
+                item.firmware = firmware.clone();
+                item.capabilities = capabilities.names();
+                item.isolation_scope = "router-visible traffic; verify AP/switch peer isolation separately; IPv6 disabled".into();
+                item.firewall_state = if firewall_current { "installed (other router chains may deny allowed flows)" } else { "missing or changed: isolation not confirmed" }.into();
+                if let Some(runtime) = &self.printers {
+                    item.dns_name = runtime.fqdn(name);
+                    item.dns_state = if runtime.dns_export_current() { "hosts exported; resolver application unconfirmed" } else { "hosts export missing or changed" }.into();
+                }
+                if let Some(kea) = &self.kea {
+                    if kea.reservation_matches(&d.mac, &item.managed_ip, name).await {
+                        item.reservation_state = "confirmed in Kea hook".into();
+                    }
+                }
+            } else {
+                item.kind = match d.kind {
+                    DeviceKind::Tuya { .. } => "tuya", DeviceKind::Bond { .. } => "bond",
+                    DeviceKind::Matter { .. } => "matter", DeviceKind::Alexa => "alexa",
+                    DeviceKind::Sense => "sense", DeviceKind::Mysa => "mysa", DeviceKind::Roku => "roku",
+                    DeviceKind::Wled => "wled", DeviceKind::Dvr => "dvr", _ => "other",
+                }.into();
+            }
+            inventory.push(item);
+        }
+        inventory.sort_by(|a, b| a.mac.cmp(&b.mac));
+        Ok(Response::new(ManagedDeviceList { devices: inventory }))
+    }
     // ── Status ────────────────────────────────────────────────────────────────
 
     async fn get_status(
@@ -98,13 +145,23 @@ impl RouterService for RouterServiceImpl {
         req: Request<DhcpReservation>,
     ) -> Result<Response<Ack>, Status> {
         let r = req.get_ref();
+        if self.db.list_all().map_err(|e| Status::internal(e.to_string()))?.iter().any(|d| {
+            matches!(d.kind, DeviceKind::Printer3d { .. }) && d.managed_ip.as_deref() == Some(r.ip.as_str())
+        }) {
+            return Err(Status::failed_precondition("address belongs to a managed printer"));
+        }
+        if let Some(d) = self.db.get_by_mac(&r.mac).map_err(|e| Status::internal(e.to_string()))? {
+            if matches!(d.kind, DeviceKind::Printer3d { .. }) {
+                return Err(Status::failed_precondition("printer reservations are managed by printer configuration"));
+            }
+        }
         let Some(ref kea) = self.kea else {
             return Ok(Response::new(Ack {
                 ok:    false,
                 error: "kea control socket not configured".into(),
             }));
         };
-        kea.reservation_add(&r.mac, &r.ip)
+        kea.reservation_add_named(&r.mac, &r.ip, &r.hostname)
             .await
             .map(|_| Response::new(Ack { ok: true, error: String::new() }))
             .map_err(|e| Status::internal(e.to_string()))
@@ -114,6 +171,11 @@ impl RouterService for RouterServiceImpl {
         &self,
         req: Request<MacAddress>,
     ) -> Result<Response<Ack>, Status> {
+        if let Some(d) = self.db.get_by_mac(&req.get_ref().mac).map_err(|e| Status::internal(e.to_string()))? {
+            if matches!(d.kind, DeviceKind::Printer3d { .. }) {
+                return Err(Status::failed_precondition("decommission the managed printer explicitly before removing its reservation"));
+            }
+        }
         let Some(ref kea) = self.kea else {
             return Ok(Response::new(Ack {
                 ok:    false,
@@ -135,13 +197,14 @@ impl RouterService for RouterServiceImpl {
         let reservations = self.db.list_all()
             .map_err(|e| Status::internal(e.to_string()))?
             .into_iter()
-            .filter(|d| !d.mac.is_empty() && !d.ip.is_empty())
+            .filter(|d| !d.mac.is_empty() && d.managed_ip.is_some())
             .map(|d| {
                 let hostname = match &d.kind {
                     DeviceKind::Tuya { tuya_id, .. } => tuya_id.clone(),
+                    DeviceKind::Printer3d { name, .. } => name.clone(),
                     _ => d.device_id.clone(),
                 };
-                DhcpReservation { mac: d.mac, ip: d.ip, hostname }
+                DhcpReservation { mac: d.mac, ip: d.managed_ip.unwrap_or_default(), hostname }
             })
             .collect();
         Ok(Response::new(DhcpReservationList { reservations }))
@@ -157,6 +220,19 @@ impl RouterService for RouterServiceImpl {
 
         if r.mac.is_empty() {
             return Err(Status::invalid_argument("mac is required"));
+        }
+        let existing = self.db.get_by_mac(&r.mac).map_err(|e| Status::internal(e.to_string()))?;
+        if r.kind == "3d-printer" || existing.as_ref().is_some_and(|d| matches!(d.kind, DeviceKind::Printer3d { .. })) {
+            let d = existing.filter(|d| matches!(d.kind, DeviceKind::Printer3d { .. }))
+                .ok_or_else(|| Status::failed_precondition("configure the printer and its isolation before registration"))?;
+            if r.kind != "3d-printer" || (!r.managed_ip.is_empty() && d.managed_ip.as_deref() != Some(r.managed_ip.as_str())) {
+                return Err(Status::failed_precondition("change managed printer identity or reservation through printer configuration"));
+            }
+            let runtime = self.printers.as_ref().ok_or_else(|| Status::failed_precondition("printer policy not configured"))?;
+            if !runtime.firewall_current().await {
+                return Err(Status::failed_precondition("printer isolation missing or changed"));
+            }
+            return Ok(Response::new(RegisterDeviceResponse { device_id: d.device_id, managed_ip: d.managed_ip.unwrap_or_default() }));
         }
         if !matches!(r.kind.as_str(), "bond" | "matter" | "mysa" | "sense" | "roku" | "wled" | "alexa" | "dvr" | "other") {
             return Err(Status::invalid_argument("kind must be bond, matter, mysa, sense, roku, wled, alexa, dvr, or other"));
@@ -251,5 +327,58 @@ impl RouterService for RouterServiceImpl {
         firewall::list().await
             .map(|rules| Response::new(FirewallRuleList { rules }))
             .map_err(|e| Status::internal(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service() -> RouterServiceImpl {
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        let db = Arc::new(RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap());
+        let (tx, _) = broadcast::channel(4);
+        let d = RouterDevice {
+            device_id: "printer-id".into(), ip: "10.40.33.197".into(),
+            managed_ip: Some("10.40.8.22".into()), mac: "70:68:71:9B:56:E0".into(),
+            kind: DeviceKind::Printer3d { name: "kobra-s1".into(), firmware: "2.7.2.7".into(), capabilities: Default::default() },
+            net_policy: NetPolicy::Isolated,
+        };
+        db.upsert(&d).unwrap();
+        RouterServiceImpl { db, discovery_tx: Arc::new(tx), kea: None, printers: None }
+    }
+
+    #[tokio::test]
+    async fn reservation_lists_assigned_address_instead_of_historical_observation() {
+        let s = service();
+        let list = s.list_dhcp_reservations(Request::new(Empty {})).await.unwrap().into_inner();
+        assert_eq!(list.reservations.len(), 1);
+        assert_eq!(list.reservations[0].ip, "10.40.8.22");
+        assert_eq!(list.reservations[0].hostname, "kobra-s1");
+        let list = s.list_managed_devices(Request::new(Empty {})).await.unwrap().into_inner();
+        assert_eq!(list.devices[0].observed_ip, "10.40.33.197");
+        assert_eq!(list.devices[0].managed_ip, "10.40.8.22");
+        assert!(list.devices[0].connectivity.starts_with("unknown"));
+        assert_eq!(list.devices[0].reservation_state, "unconfirmed");
+        assert!(list.devices[0].firewall_state.starts_with("missing"));
+    }
+
+    #[tokio::test]
+    async fn isolated_identity_and_address_cannot_be_mutated_through_generic_rpcs() {
+        let s = service();
+        let result = s.add_dhcp_reservation(Request::new(DhcpReservation {
+            mac: "70:68:71:9b:56:e2".into(), ip: "10.40.8.22".into(), hostname: "other".into(),
+        })).await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+        let result = s.remove_dhcp_reservation(Request::new(MacAddress { mac: "70:68:71:9b:56:e0".into() })).await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+        let result = s.register_device(Request::new(RegisterDeviceRequest {
+            mac: "70:68:71:9b:56:e0".into(), kind: "other".into(), ..Default::default()
+        })).await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+        let result = s.register_device(Request::new(RegisterDeviceRequest {
+            mac: "70:68:71:9b:56:e2".into(), kind: "3d-printer".into(), ..Default::default()
+        })).await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
     }
 }

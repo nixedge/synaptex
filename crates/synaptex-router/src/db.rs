@@ -19,6 +19,12 @@ pub enum DeviceKind {
     Wled,
     Dvr,
     Other(String),
+    // Append variants: postcard persists the discriminant.
+    Printer3d {
+        name: String,
+        firmware: String,
+        capabilities: crate::printer::Capabilities,
+    },
 }
 
 impl DeviceKind {
@@ -28,7 +34,7 @@ impl DeviceKind {
             DeviceKind::Tuya   { tuya_id, .. } => Some(tuya_id.clone()),
             DeviceKind::Bond   { bond_id, .. }  => Some(bond_id.clone()),
             DeviceKind::Matter { node_id }     => Some(node_id.to_string()),
-            DeviceKind::Alexa | DeviceKind::Sense | DeviceKind::Mysa | DeviceKind::Roku | DeviceKind::Wled | DeviceKind::Dvr | DeviceKind::Other(_) => None,
+            DeviceKind::Alexa | DeviceKind::Sense | DeviceKind::Mysa | DeviceKind::Roku | DeviceKind::Wled | DeviceKind::Dvr | DeviceKind::Other(_) | DeviceKind::Printer3d { .. } => None,
         }
     }
 }
@@ -46,6 +52,8 @@ pub enum NetPolicy {
     FirmwareUpdate,
     /// Inherently cloud-dependent (e.g. Alexa, Google Home).
     CloudDependent,
+    /// Local-only isolation; access comes solely from explicit capabilities.
+    Isolated,
 }
 
 impl Default for NetPolicy {
@@ -103,8 +111,8 @@ impl RouterDb {
         managed_host_end:   u8,
     ) -> Result<Self> {
         anyhow::ensure!(
-            managed_host_start <= managed_host_end,
-            "managed-host-start ({managed_host_start}) must be ≤ managed-host-end ({managed_host_end})",
+            managed_host_start > 0 && managed_host_end < 255 && managed_host_start <= managed_host_end,
+            "managed host range must be ordered and within 1..254 (got {managed_host_start}..{managed_host_end})",
         );
         Ok(Self {
             devices:            db.open_tree("devices")?,
@@ -184,9 +192,14 @@ impl RouterDb {
     /// a hard operational limit (~204 devices on a /24).
     pub fn allocate_ip(&self, device_id: &str) -> Result<Ipv4Addr> {
         for host in self.managed_host_start..=self.managed_host_end {
+            if self.allocated_ips.get([host])?.as_deref() == Some(device_id.as_bytes()) {
+                let [a, b, c] = self.managed_subnet;
+                return Ok(Ipv4Addr::new(a, b, c, host));
+            }
+        }
+        for host in self.managed_host_start..=self.managed_host_end {
             let key = [host];
-            if self.allocated_ips.get(key)?.is_none() {
-                self.allocated_ips.insert(key, device_id.as_bytes())?;
+            if self.allocated_ips.compare_and_swap(key, None as Option<&[u8]>, Some(device_id.as_bytes()))?.is_ok() {
                 let [a, b, c] = self.managed_subnet;
                 return Ok(Ipv4Addr::new(a, b, c, host));
             }
@@ -217,15 +230,12 @@ impl RouterDb {
             a, b, c, self.managed_host_end,
         );
         let key = [host];
-        match self.allocated_ips.get(key)? {
-            Some(existing) if existing.as_ref() != device_id.as_bytes() => {
-                let owner = std::str::from_utf8(&existing).unwrap_or("?");
+        match self.allocated_ips.compare_and_swap(key, None as Option<&[u8]>, Some(device_id.as_bytes()))? {
+            Err(conflict) if conflict.current.as_deref() != Some(device_id.as_bytes()) => {
+                let owner = conflict.current.as_deref().and_then(|v| std::str::from_utf8(v).ok()).unwrap_or("?");
                 anyhow::bail!("IP {ip} is already allocated to device {owner}");
             }
-            _ => {
-                self.allocated_ips.insert(key, device_id.as_bytes())?;
-                Ok(addr)
-            }
+            _ => Ok(addr),
         }
     }
 
@@ -240,5 +250,37 @@ impl RouterDb {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_postcard_variant_and_record_still_decode() {
+        // Original Other discriminant is 9. Do not insert printer before it.
+        assert_eq!(postcard::to_allocvec(&DeviceKind::Other("x".into())).unwrap(), [9, 1, b'x']);
+        let original = RouterDevice {
+            device_id: "legacy".into(), ip: "10.40.8.90".into(), mac: "AA:BB:CC:DD:EE:02".into(),
+            managed_ip: Some("10.40.8.21".into()), kind: DeviceKind::Other("x".into()), net_policy: NetPolicy::Provisioned,
+        };
+        let expected: Vec<u8> = [b"\x06legacy\x0a10.40.8.90\x11AA:BB:CC:DD:EE:02\x01\x0a10.40.8.21\x09\x01x\x01".as_slice()].concat();
+        assert_eq!(postcard::to_allocvec(&original).unwrap(), expected);
+        assert_eq!(postcard::from_bytes::<RouterDevice>(&expected).unwrap(), original);
+    }
+
+    #[test]
+    fn concurrent_claims_are_unique_and_exhaustion_is_reported() {
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        let db = std::sync::Arc::new(RouterDb::open(&sled, [10,40,8], 21, 24).unwrap());
+        let workers: Vec<_> = (0..4).map(|n| {
+            let db = db.clone();
+            std::thread::spawn(move || db.allocate_ip(&format!("device-{n}")).unwrap())
+        }).collect();
+        let addresses: std::collections::HashSet<_> = workers.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(addresses.len(), 4);
+        assert!(db.allocate_ip("overflow").is_err());
+        assert_eq!(db.allocate_ip("device-0").unwrap(), db.allocate_ip("device-0").unwrap());
     }
 }

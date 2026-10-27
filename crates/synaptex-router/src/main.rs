@@ -3,6 +3,7 @@ mod dhcp;
 mod discovery;
 mod firewall;
 mod kea;
+mod printer;
 mod rpc;
 mod tls;
 
@@ -81,6 +82,14 @@ struct Args {
     /// Last host octet synaptex may allocate within the managed subnet (inclusive).
     #[arg(long, env = "SYNAPTEX_ROUTER_MANAGED_HOST_END", default_value = "223")]
     managed_host_end: u8,
+
+    /// Managed printer configuration; requires nftables and CAP_NET_ADMIN.
+    #[arg(long, env = "SYNAPTEX_ROUTER_PRINTER_CONFIG")]
+    printer_config: Option<PathBuf>,
+
+    /// Hosts export for the deployment's existing local DNS resolver.
+    #[arg(long, default_value = "/run/synaptex-router/printers.hosts", env = "SYNAPTEX_ROUTER_PRINTER_DNS_HOSTS")]
+    printer_dns_hosts: PathBuf,
 }
 
 // ─── Entry point ─────────────────────────────────────────────────────────────
@@ -134,6 +143,17 @@ async fn main() -> Result<()> {
             .context("open router db trees")?
     );
 
+    // Install isolation before any reservation is pushed to Kea.
+    let printers = if let Some(path) = &args.printer_config {
+        anyhow::ensure!(args.kea_socket.is_some() && args.kea_subnet_id > 0,
+            "managed printers require a Kea socket and subnet ID");
+        Some(Arc::new(printer::Runtime::start(path, &args.printer_dns_hosts, &router_db).await?))
+    } else {
+        anyhow::ensure!(!router_db.list_all()?.iter().any(|d| matches!(d.kind, db::DeviceKind::Printer3d { .. })),
+            "persisted printers require --printer-config; decommission explicitly before disabling isolation");
+        None
+    };
+
     // ── Discovery broadcast channel ───────────────────────────────────────────
     // The discovery listener sends DiscoveredDevice events on this channel.
     // Each connected WatchDiscovery RPC stream subscribes to receive them.
@@ -167,9 +187,11 @@ async fn main() -> Result<()> {
             let client_sync = client.clone();
             let db_sync     = router_db.clone();
             tokio::spawn(async move {
-                cmd_connected.notified().await;
-                if let Err(e) = client_sync.sync_from_db(&db_sync).await {
-                    warn!("dhcp: startup reservation sync failed: {e}");
+                loop {
+                    cmd_connected.notified().await;
+                    if let Err(e) = client_sync.sync_from_db(&db_sync).await {
+                        warn!("dhcp: reservation sync failed: {e}");
+                    }
                 }
             });
             Some(client)
@@ -187,7 +209,7 @@ async fn main() -> Result<()> {
     discovery::spawn(discovery_tx.clone(), router_db.clone(), interfaces, kea_client.clone());
 
     // ── gRPC service ──────────────────────────────────────────────────────────
-    let service = rpc::RouterServiceImpl { discovery_tx, db: router_db, kea: kea_client };
+    let service = rpc::RouterServiceImpl { discovery_tx, db: router_db, kea: kea_client, printers };
 
     info!(listen = %args.listen, "gRPC server listening");
 

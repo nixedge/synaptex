@@ -3,7 +3,7 @@ use clap::Subcommand;
 
 #[derive(Debug, Subcommand)]
 pub enum RouterCmd {
-    /// List all Tuya devices currently in the router's discovery cache.
+    /// List router inventory, reservations, and effective managed printer policy.
     Devices,
 }
 
@@ -31,7 +31,7 @@ async fn devices(url: &str, key: Option<&str>) -> Result<()> {
     }
 
     println!("{:<19} {:<16} {:<16} {:<32} VERSION",
-        "MAC", "CURRENT IP", "MANAGED IP", "TUYA_ID");
+        "MAC", "OBSERVED IP", "MANAGED IP", "TUYA_ID");
     println!("{}", "-".repeat(90));
     for d in &devices {
         println!("{:<19} {:<16} {:<16} {:<32} {}",
@@ -41,6 +41,14 @@ async fn devices(url: &str, key: Option<&str>) -> Result<()> {
             d["tuya_id"].as_str().unwrap_or("-"),
             d["version"].as_str().unwrap_or("-"),
         );
+        if d["kind"] == "3d-printer" {
+            println!("  {} (3d-printer), {}", d["name"].as_str().unwrap_or("-"), d["firmware"].as_str().unwrap_or("-"));
+            for (label, field) in [("Policy", "network_policy"), ("Reservation", "reservation_state"), ("Firewall", "firewall_state"),
+                ("DNS name", "dns_name"), ("DNS", "dns_state"), ("Connectivity", "connectivity"), ("Isolation", "isolation_scope")] {
+                println!("  {label}: {}", d[field].as_str().unwrap_or("unknown"));
+            }
+            println!("  Capabilities: {}", d["capabilities"]);
+        }
     }
     println!("\n{} device(s)", devices.len());
     Ok(())

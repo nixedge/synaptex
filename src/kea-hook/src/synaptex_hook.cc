@@ -346,6 +346,9 @@ static std::string handle_reservation_add(ConstElementPtr args) {
             SUBNET_ID_UNUSED,
             isc::asiolink::IOAddress(ip_e->stringValue())
         );
+        if (auto hostname = args->get("hostname")) {
+            host->setHostname(hostname->stringValue());
+        }
         // Write directly to g_host_source — add() is a natural upsert by MAC
         // key so no duplicate-check is needed.  We bypass HostMgr::add() here
         // because HostMgr::add() throws "no hosts-database configured" when its
@@ -387,6 +390,20 @@ static std::string dispatch_cmd(const std::string& line) {
         std::string cmd = cmd_e->stringValue();
         if (cmd == "reservation-add") return handle_reservation_add(msg);
         if (cmd == "reservation-del") return handle_reservation_del(msg);
+        if (cmd == "reservation-get") {
+            auto mac_e = msg->get("mac");
+            auto subnet_e = msg->get("subnet_id");
+            if (!mac_e || !subnet_e) return "{\"result\":1,\"text\":\"missing mac/subnet_id\"}\n";
+            auto mac = parse_mac_bytes(mac_e->stringValue());
+            auto host = g_host_source->get4(SubnetID(subnet_e->intValue()),
+                Host::IDENT_HWADDR, mac.data(), mac.size());
+            if (!host) return "{\"result\":1,\"text\":\"not found\"}\n";
+            auto result = Element::createMap();
+            result->set("result", Element::create(0));
+            result->set("ip", Element::create(host->getIPv4Reservation().toText()));
+            result->set("hostname", Element::create(host->getHostname()));
+            return result->str() + "\n";
+        }
         return "{\"result\":1,\"text\":\"unknown cmd\"}\n";
     } catch (const std::exception& e) {
         return std::string("{\"result\":1,\"text\":\"parse error: ") + e.what() + "\"}\n";
