@@ -1,8 +1,0 @@
-{
-  "iot_interface": "REPLACE-ME",
-  "router_ipv4": "10.40.8.1",
-  "local_domain": "replace.invalid",
-  "excluded_ips": [],
-  "allocation_inventory_verified": false,
-  "printers": []
-}

@@ -227,7 +227,7 @@ impl RouterService for RouterServiceImpl {
             if r.kind != "3d-printer" {
                 return Err(Status::failed_precondition("managed printers cannot be downgraded through generic registration"));
             }
-            let runtime = self.printers.as_ref().ok_or_else(|| Status::failed_precondition("printer policy not configured"))?;
+            let runtime = self.printers.as_ref().ok_or_else(|| Status::failed_precondition("printer policy requires shared router settings: managedInterface, managedRouterAddress and localDomain"))?;
             let kea = self.kea.as_ref().ok_or_else(|| Status::failed_precondition("printer reservations require Kea"))?;
             let d = runtime.register(&self.db, kea, r).await
                 .map_err(|e| Status::failed_precondition(format!("printer registration incomplete: {e:#}")))?;
@@ -348,6 +348,26 @@ mod tests {
         };
         db.upsert(&d).unwrap();
         RouterServiceImpl { db, discovery_tx: Arc::new(tx), kea: None, printers: None }
+    }
+
+    #[tokio::test]
+    async fn missing_shared_context_rejects_printer_before_allocating_or_saving() {
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        let db = Arc::new(RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap());
+        let (tx, _) = broadcast::channel(4);
+        let service = RouterServiceImpl { db: db.clone(), discovery_tx: Arc::new(tx), kea: None, printers: None };
+        let error = service.register_device(Request::new(RegisterDeviceRequest {
+            mac: "70:68:71:9b:56:e0".into(), kind: "3d-printer".into(),
+            printer: Some(synaptex_router_proto::PrinterRegistration {
+                name: "kobra-s1".into(), profile: "rinkhals".into(),
+                printing_clients: vec!["10.40.33.0/24".into()], ..Default::default()
+            }), ..Default::default()
+        })).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("shared router settings"));
+        assert!(db.list_all().unwrap().is_empty());
+        assert!(db.printer_settings().unwrap().is_empty());
+        assert_eq!(db.allocate_ip("unrelated-device").unwrap().to_string(), "10.40.8.21");
     }
 
     #[tokio::test]

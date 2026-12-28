@@ -1,4 +1,4 @@
-//! Declarative managed printers. Policy is independent of controller plugins.
+//! State-owned managed printers using the router's shared network context.
 use std::{collections::HashSet, net::Ipv4Addr, path::Path, process::Stdio};
 
 use anyhow::{ensure, Context, Result};
@@ -107,18 +107,13 @@ impl Printer {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// An in-memory policy snapshot, never a deployment configuration file.
+#[derive(Debug, Clone)]
 pub struct Config {
     pub iot_interface: String,
     pub router_ipv4: Ipv4Addr,
     pub local_domain: String,
-    /// All addresses in the managed range used outside RouterDb, including pools.
-    pub excluded_ips: Vec<Ipv4Addr>,
-    /// Explicit operator confirmation that the pool was checked against deployment.
-    pub allocation_inventory_verified: bool,
-    #[serde(default)]
-    pub printers: Vec<Printer>,
+    printers: Vec<Printer>,
 }
 
 fn dns_label(s: &str) -> bool {
@@ -148,6 +143,15 @@ fn valid_client(s: &str) -> bool {
 }
 
 impl Config {
+    pub fn network(iot_interface: String, router_ipv4: Ipv4Addr, local_domain: String) -> Self {
+        Self {
+            iot_interface,
+            router_ipv4,
+            local_domain,
+            printers: vec![],
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.iot_interface.is_empty()
@@ -161,10 +165,6 @@ impl Config {
         ensure!(
             self.local_domain.len() <= 253 && self.local_domain.split('.').all(dns_label),
             "local_domain must be the existing DNS domain, without a trailing dot"
-        );
-        ensure!(
-            self.allocation_inventory_verified,
-            "verify external reservations and dynamic pools before allocation"
         );
         let mut names = HashSet::new();
         let mut macs = HashSet::new();
@@ -199,6 +199,7 @@ impl Config {
 
     pub fn register(&self, db: &RouterDb) -> Result<Vec<RouterDevice>> {
         self.validate()?;
+        db.validate_router_address(self.router_ipv4)?;
         // Do not silently erase policy for a previously managed printer.
         for d in db.list_all()? {
             // Also protect legacy records whose allocation index needs backfill.
@@ -207,11 +208,8 @@ impl Config {
             }
             if matches!(d.kind, DeviceKind::Printer3d { .. }) {
                 ensure!(self.printers.iter().any(|p| p.mac.eq_ignore_ascii_case(&d.mac)),
-                    "printer {} removed from config; decommission it explicitly before removing isolation", d.mac);
+                    "printer {} is missing persisted policy settings; restore its state before removing isolation", d.mac);
             }
-        }
-        for ip in &self.excluded_ips {
-            db.reserve_ip(&ip.to_string(), "external-reservation")?;
         }
         let mut devices = vec![];
         for p in &self.printers {
@@ -336,7 +334,6 @@ impl Config {
 
 pub struct Runtime {
     context: Config,
-    declarations: Vec<Printer>,
     pub dns_hosts: std::path::PathBuf,
     state: Mutex<Applied>,
     backend: Box<dyn PolicyBackend>,
@@ -404,55 +401,50 @@ async fn live_tables() -> Result<Vec<serde_json::Value>> {
 }
 
 impl Runtime {
-    pub async fn start(path: &Path, hosts: &Path, db: &RouterDb) -> Result<Self> {
-        let config: Config = serde_json::from_slice(&std::fs::read(path)?)
-            .context("parse managed printer configuration")?;
-        Self::initialize(config, hosts, db, Box::new(Nft)).await
+    pub async fn start(context: Config, hosts: &Path, db: &RouterDb) -> Result<Self> {
+        Self::initialize(context, hosts, db, Box::new(Nft)).await
     }
 
     async fn initialize(
-        mut context: Config,
+        context: Config,
         hosts: &Path,
         db: &RouterDb,
         backend: Box<dyn PolicyBackend>,
     ) -> Result<Self> {
         context.validate()?;
+        db.validate_router_address(context.router_ipv4)?;
+        ensure!(
+            context.printers.is_empty(),
+            "network context cannot declare devices; use CLI registration"
+        );
         let stored = db.printer_settings()?;
-        let mut combined = context.clone();
-        for settings in &stored {
-            if !combined
-                .printers
-                .iter()
-                .any(|p| p.mac.eq_ignore_ascii_case(&settings.printer.mac))
-            {
-                combined.printers.push(settings.printer.clone());
-            }
-        }
-        combined.validate()?;
-        // A legacy declaration may be imported once; stale declarations cannot overwrite state.
-        for p in &context.printers {
-            if let Some(s) = stored
-                .iter()
-                .find(|s| s.printer.mac.eq_ignore_ascii_case(&p.mac))
-            {
-                let mut legacy = p.clone();
-                legacy.mac = legacy.mac.to_ascii_lowercase();
-                ensure!(s.printer == legacy, "printer {} conflicts with persisted settings; remove its deployment declaration before changing through CLI", p.mac);
-            }
-        }
-        let declarations = std::mem::take(&mut context.printers);
-        for mut p in declarations.clone() {
-            p.mac = p.mac.to_ascii_lowercase();
-            if !stored.iter().any(|s| s.printer.mac == p.mac) {
+        // Original postcard records did not contain source permissions. Preserve identity
+        // and reservation, but restore isolation with no grants until explicitly registered.
+        for d in db.list_all()? {
+            if let DeviceKind::Printer3d { name, firmware, .. } = &d.kind {
+                if stored
+                    .iter()
+                    .any(|s| s.printer.mac.eq_ignore_ascii_case(&d.mac))
+                {
+                    continue;
+                }
                 db.save_printer(&StoredPrinter {
-                    printer: p,
-                    managed_ip: None,
+                    printer: Printer {
+                        name: name.clone(),
+                        mac: d.mac.to_ascii_lowercase(),
+                        firmware: firmware.clone(),
+                        profile: String::new(),
+                        capabilities: Capabilities::default(),
+                        printing_clients: vec![],
+                        administration_clients: vec![],
+                        native_ports_verified: false,
+                    },
+                    managed_ip: d.managed_ip.clone(),
                 })?;
             }
         }
         let runtime = Self {
             context,
-            declarations,
             dns_hosts: hosts.to_path_buf(),
             state: Mutex::new(Applied::default()),
             backend,
@@ -484,15 +476,6 @@ impl Runtime {
             .as_ref()
             .context("printer settings are required")?;
         let printer = Printer::from_registration(&request.mac, settings)?;
-        if let Some(declaration) = self
-            .declarations
-            .iter()
-            .find(|p| p.mac.eq_ignore_ascii_case(&printer.mac))
-        {
-            let mut declaration = declaration.clone();
-            declaration.mac = declaration.mac.to_ascii_lowercase();
-            ensure!(declaration == printer, "remove the legacy printer declaration and restart before changing its state through CLI");
-        }
         ensure!(
             request.ip.is_empty() || request.ip.parse::<Ipv4Addr>().is_ok(),
             "invalid observed IPv4 address"
@@ -505,6 +488,10 @@ impl Runtime {
         desired.validate()?;
         let existing = db.get_by_mac(&printer.mac)?;
         if !request.managed_ip.is_empty() {
+            ensure!(
+                request.managed_ip != self.context.router_ipv4.to_string(),
+                "router address cannot be allocated to a device"
+            );
             if let Some(ip) = existing.as_ref().and_then(|d| d.managed_ip.as_deref()) {
                 ensure!(
                     ip == request.managed_ip,
@@ -561,6 +548,11 @@ impl Runtime {
         applied.current = false;
         let config = self.desired(db)?;
         let devices = config.register(db)?;
+        if devices.is_empty() {
+            // Generic-only deployments need no nft transaction or kernel policy support.
+            atomic_export(&self.dns_hosts, "")?;
+            return Ok(());
+        }
         let rules = config.ruleset(&devices);
         let expected = self.backend.apply(&rules).await?;
         let hosts = config.hosts(&devices);
@@ -677,9 +669,21 @@ mod tests {
     }
 
     fn context() -> Config {
-        let mut c = config();
-        c.printers.clear();
-        c
+        Config::network(
+            "br-iot".into(),
+            "10.40.8.1".parse().unwrap(),
+            "home.arpa".into(),
+        )
+    }
+
+    fn database(sled: &sled::Db, end: u8) -> RouterDb {
+        let db = RouterDb::open(sled, [10, 40, 8], 21, end).unwrap();
+        db.configure_pool(
+            &["10.40.8.21".parse().unwrap()],
+            Some("10.40.8.1".parse().unwrap()),
+        )
+        .unwrap();
+        db
     }
 
     async fn hook(
@@ -728,6 +732,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_state_does_not_install_policy_and_invalid_context_does_not_create_state() {
+        let directory = TestDir::new();
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        let db = database(&sled, 24);
+        let fake = FakeNft::default();
+        let hosts = directory.0.join("printers.hosts");
+        Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+            .await
+            .unwrap();
+        assert!(fake.0.lock().unwrap().events.is_empty());
+        assert!(db.list_all().unwrap().is_empty());
+        let mut invalid = context();
+        invalid.router_ipv4 = "10.40.33.1".parse().unwrap();
+        assert!(Runtime::initialize(invalid, &hosts, &db, Box::new(fake))
+            .await
+            .is_err());
+        assert!(db.printer_settings().unwrap().is_empty());
+        assert!(db.list_all().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn registration_retries_restart_and_second_printer_preserve_identity_and_policy() {
         let directory = TestDir::new();
         let fake = FakeNft::default();
@@ -735,7 +760,7 @@ mod tests {
         let first;
         {
             let sled = sled::open(directory.0.join("db")).unwrap();
-            let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+            let db = database(&sled, 24);
             let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
                 .await
                 .unwrap();
@@ -761,7 +786,7 @@ mod tests {
             worker.abort();
         }
         let sled = sled::open(directory.0.join("db")).unwrap();
-        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let db = database(&sled, 24);
         let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
             .await
             .unwrap();
@@ -781,7 +806,7 @@ mod tests {
     async fn policy_and_export_failures_do_not_publish_and_retry_reuses_pending_address() {
         let directory = TestDir::new();
         let sled = sled::Config::new().temporary(true).open().unwrap();
-        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let db = database(&sled, 24);
         let fake = FakeNft::default();
         let hosts = directory.0.join("printers.hosts");
         let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
@@ -838,7 +863,7 @@ mod tests {
     async fn promotion_preserves_address_and_invalid_requests_do_not_mutate_settings() {
         let directory = TestDir::new();
         let sled = sled::Config::new().temporary(true).open().unwrap();
-        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let db = database(&sled, 24);
         let original = RouterDevice {
             device_id: "existing".into(),
             mac: "70:68:71:9B:56:E0".into(),
@@ -884,7 +909,7 @@ mod tests {
         let fake = FakeNft::default();
         let hosts = directory.0.join("printers.hosts");
         let sled = sled::Config::new().temporary(true).open().unwrap();
-        let db = Arc::new(RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap());
+        let db = Arc::new(database(&sled, 24));
         let runtime = Arc::new(
             Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
                 .await
@@ -946,7 +971,7 @@ mod tests {
         let pending;
         {
             let sled = sled::open(directory.0.join("db")).unwrap();
-            let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+            let db = database(&sled, 24);
             let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
                 .await
                 .unwrap();
@@ -960,7 +985,7 @@ mod tests {
         }
         fake.0.lock().unwrap().fail = false;
         let sled = sled::open(directory.0.join("db")).unwrap();
-        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let db = database(&sled, 24);
         let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
             .await
             .unwrap();
@@ -974,7 +999,7 @@ mod tests {
     async fn explicit_address_and_exhausted_pool_keep_existing_allocations() {
         let directory = TestDir::new();
         let sled = sled::Config::new().temporary(true).open().unwrap();
-        let db = RouterDb::open(&sled, [10, 40, 8], 21, 23).unwrap();
+        let db = database(&sled, 23);
         let fake = FakeNft::default();
         let hosts = directory.0.join("printers.hosts");
         let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
@@ -1019,47 +1044,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_import_survives_removal_but_conflicting_declarations_fail() {
+    async fn legacy_record_migrates_without_grants_and_cli_restores_explicit_permissions() {
         let directory = TestDir::new();
         let sled = sled::Config::new().temporary(true).open().unwrap();
-        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let db = database(&sled, 24);
         let fake = FakeNft::default();
         let hosts = directory.0.join("printers.hosts");
-        let runtime = Runtime::initialize(config(), &hosts, &db, Box::new(fake.clone()))
+        let original = config().register(&db).unwrap()[0].clone();
+        assert!(db.printer_settings().unwrap().is_empty());
+        let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
             .await
             .unwrap();
-        let first = db.list_all().unwrap();
-        let disconnected = crate::dhcp::KeaClient::new(Default::default(), 10408);
-        assert!(runtime
-            .register(
-                &db,
-                &disconnected,
-                &request("70:68:71:9b:56:e0", "kobra-s1")
-            )
+        let migrated = db.get_by_mac(&original.mac).unwrap().unwrap();
+        assert_eq!(migrated.device_id, original.device_id);
+        assert_eq!(migrated.managed_ip, original.managed_ip);
+        assert!(db.printer_settings().unwrap()[0]
+            .printer
+            .capabilities
+            .names()
+            .is_empty());
+        assert!(runtime.firewall_current().await);
+        assert!(!fake
+            .0
+            .lock()
+            .unwrap()
+            .rules
+            .contains("tcp dport { 80, 7125 }"));
+        let (kea, worker) = hook(fake.clone(), hosts.clone(), false).await;
+        let registered = runtime
+            .register(&db, &kea, &request(&original.mac, "kobra-s1"))
             .await
-            .is_err());
+            .unwrap();
+        assert_eq!(registered.device_id, original.device_id);
+        assert_eq!(registered.managed_ip, original.managed_ip);
+        assert!(fake
+            .0
+            .lock()
+            .unwrap()
+            .rules
+            .contains("tcp dport { 80, 7125 }"));
         drop(runtime);
-        Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+        Runtime::initialize(context(), &hosts, &db, Box::new(fake))
             .await
             .unwrap();
-        assert_eq!(db.list_all().unwrap(), first);
-        let mut conflicting = config();
-        conflicting.printers[0].capabilities.ssh = true;
-        assert!(
-            Runtime::initialize(conflicting, &hosts, &db, Box::new(fake))
-                .await
-                .is_err()
-        );
-        assert_eq!(db.list_all().unwrap(), first);
+        assert_eq!(db.list_all().unwrap(), vec![registered]);
+        worker.abort();
     }
 
     fn config() -> Config {
-        serde_json::from_str(r#"{
-          "iot_interface":"br-iot", "router_ipv4":"10.40.8.1", "local_domain":"home.arpa",
-          "excluded_ips":["10.40.8.21"], "allocation_inventory_verified":true,
-          "printers":[{"name":"kobra-s1","mac":"70:68:71:9b:56:e0","firmware":"Anycubic 2.7.2.7 + Rinkhals",
-          "capabilities":{"moonraker":true}, "printing_clients":["10.40.33.0/24"], "administration_clients":["10.40.33.10/32"]}]
-        }"#).unwrap()
+        let mut config = context();
+        config.printers.push(Printer {
+            name: "kobra-s1".into(),
+            mac: "70:68:71:9b:56:e0".into(),
+            firmware: "Anycubic 2.7.2.7 + Rinkhals".into(),
+            profile: String::new(),
+            capabilities: Capabilities {
+                moonraker: true,
+                ..Default::default()
+            },
+            printing_clients: vec!["10.40.33.0/24".into()],
+            administration_clients: vec!["10.40.33.10/32".into()],
+            native_ports_verified: false,
+        });
+        config
     }
 
     #[test]
@@ -1078,11 +1125,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unverified_pool_duplicate_identity_and_injection() {
+    fn rejects_duplicate_identity_and_injection() {
         let mut c = config();
-        c.allocation_inventory_verified = false;
-        assert!(c.validate().is_err());
-        c = config();
         c.printers.push(c.printers[0].clone());
         assert!(c.validate().is_err());
         for bad in [
@@ -1111,18 +1155,18 @@ mod tests {
     fn identity_and_dns_survive_reopen_and_reservation_conflicts_fail() {
         let sled = sled::Config::new().temporary(true).open().unwrap();
         let c = config();
-        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let db = database(&sled, 24);
         let first = c.register(&db).unwrap();
         assert_eq!(first[0].managed_ip.as_deref(), Some("10.40.8.22"));
         assert_eq!(c.hosts(&first), "10.40.8.22 kobra-s1.home.arpa kobra-s1\n");
         assert_eq!(db.list_all().unwrap(), first);
         drop(db);
-        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let db = database(&sled, 24);
         assert_eq!(c.register(&db).unwrap(), first);
         assert!(db.reserve_ip("10.40.8.22", "other").is_err());
-        let mut conflict = c.clone();
-        conflict.excluded_ips.push("10.40.8.22".parse().unwrap());
-        assert!(conflict.register(&db).is_err());
+        assert!(db
+            .configure_pool(&["10.40.8.22".parse().unwrap()], None)
+            .is_err());
         let mut removed = c.clone();
         removed.printers[0].mac = "70:68:71:9b:56:e2".into();
         assert!(removed.register(&db).is_err());
@@ -1131,7 +1175,7 @@ mod tests {
     #[test]
     fn capabilities_generate_narrow_client_grants_and_dual_stack_denial() {
         let sled = sled::Config::new().temporary(true).open().unwrap();
-        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let db = database(&sled, 24);
         let mut c = config();
         let d = c.register(&db).unwrap();
         let rules = c.ruleset(&d);

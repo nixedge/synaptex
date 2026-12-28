@@ -8,6 +8,11 @@
         ...
       }: let
         cfg = config.services.synaptex-router;
+        hasManagedPolicy = cfg.managedInterface != null;
+        managedAddresses =
+          if cfg.managedInterface == null then []
+          else lib.filter (address: lib.hasPrefix "${cfg.managedSubnet}." address.address)
+            (config.networking.interfaces.${cfg.managedInterface}.ipv4.addresses or []);
       in {
         options.services.synaptex-router = {
           enable = lib.mkEnableOption "Synaptex router daemon (firewall, DHCP, device discovery)";
@@ -126,24 +131,50 @@
             '';
           };
 
+          managedExcludedIPs = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [];
+            description = ''
+              Addresses inside the managed pool reserved outside Synaptex, including
+              every address in any overlapping dynamic pool. Applies to all managed
+              device types. Existing persisted assignments cannot be overwritten.
+            '';
+          };
+
+          managedInterface = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "br-iot";
+            description = ''
+              L2 interface for managed-device policy enforcement. The original device
+              MAC must be visible here. Independent of the discovery interfaces list.
+              Required for isolated device profiles such as Rinkhals printers.
+            '';
+          };
+
+          managedRouterAddress = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = if builtins.length managedAddresses == 1 then (builtins.head managedAddresses).address else null;
+            defaultText = "the sole IPv4 address in managedSubnet on managedInterface, or null";
+            description = ''
+              Router IPv4 address on the managed network, providing DHCP/DNS/NTP.
+              Defaults from the configured NixOS interface when unambiguous; specify
+              explicitly for dynamically configured or otherwise ambiguous interfaces.
+              A relay address is not assumed to be the local enforcement router.
+            '';
+          };
+
+          localDomain = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = config.networking.domain;
+            defaultText = lib.literalExpression "config.networking.domain";
+            description = "Existing local DNS domain for managed-device names, without a trailing dot.";
+          };
+
           openFirewall = lib.mkOption {
             type = lib.types.bool;
             default = false;
             description = "Open the gRPC port in the firewall.";
-          };
-
-          printerConfig = lib.mkOption {
-            type = lib.types.nullOr lib.types.path;
-            default = null;
-            description = ''
-              Validated shared managed-printer network JSON configuration. An empty
-              printers list enables stateful CLI registration; legacy entries are
-              imported into persistent state. Enables atomic printer
-              nftables policy and IPv6 MAC isolation (Linux 5.16+). See
-              docs/managed-printers.md before deployment. The existing resolver
-              must consume /run/synaptex-router/printers.hosts, and AP/switch
-              isolation must be verified separately. Contains no credentials.
-            '';
           };
 
           logLevel = lib.mkOption {
@@ -188,8 +219,12 @@
               message = "services.synaptex-router: keaIotRelay must be set when keaSocket is configured.";
             }
             {
-              assertion = cfg.printerConfig == null || (cfg.keaSocket != null && cfg.keaSubnetId > 0 && config.networking.nftables.enable);
-              message = "services.synaptex-router: printerConfig requires Kea socket/subnet ID and networking.nftables.enable.";
+              assertion = hasManagedPolicy == (cfg.managedRouterAddress != null);
+              message = "services.synaptex-router: managedInterface and managedRouterAddress must be set together (an unambiguous NixOS interface address supplies the default).";
+            }
+            {
+              assertion = !hasManagedPolicy || (cfg.localDomain != null && cfg.keaSocket != null && cfg.keaSubnetId > 0 && config.networking.nftables.enable);
+              message = "services.synaptex-router: managed-device policy requires localDomain, Kea socket/subnet ID and networking.nftables.enable.";
             }
           ];
 
@@ -240,7 +275,7 @@
             wantedBy = ["multi-user.target"];
             after = ["network-online.target" "kea-dhcp4.service" "nftables.service"];
             wants = ["network-online.target"];
-            path = lib.optionals (cfg.printerConfig != null) [pkgs.nftables];
+            path = lib.optionals hasManagedPolicy [pkgs.nftables];
 
             serviceConfig = let
               stateDir = "/var/lib/synaptex-router";
@@ -275,9 +310,16 @@
                 ++ lib.optionals (cfg.keaSocket != null && cfg.keaSubnetId != 0) [
                   "--kea-subnet-id ${toString cfg.keaSubnetId}"
                 ]
-                ++ lib.optionals (cfg.printerConfig != null) [
-                  "--printer-config ${lib.escapeShellArg (toString cfg.printerConfig)}"
+                ++ lib.optionals hasManagedPolicy [
+                  "--managed-interface ${lib.escapeShellArg cfg.managedInterface}"
                 ]
+                ++ lib.optionals (cfg.managedRouterAddress != null) [
+                  "--managed-router-address ${lib.escapeShellArg cfg.managedRouterAddress}"
+                ]
+                ++ lib.optionals (cfg.localDomain != null) [
+                  "--local-domain ${lib.escapeShellArg cfg.localDomain}"
+                ]
+                ++ map (ip: "--managed-excluded-ip ${lib.escapeShellArg ip}") cfg.managedExcludedIPs
               );
 
               Environment = ["RUST_LOG=${cfg.logLevel}"];
@@ -295,8 +337,8 @@
               RestartSec = "5s";
 
               # Needs CAP_NET_RAW for SO_BINDTODEVICE and raw UDP.
-              AmbientCapabilities = ["CAP_NET_RAW"] ++ lib.optionals (cfg.printerConfig != null) ["CAP_NET_ADMIN"];
-              CapabilityBoundingSet = ["CAP_NET_RAW"] ++ lib.optionals (cfg.printerConfig != null) ["CAP_NET_ADMIN"];
+              AmbientCapabilities = ["CAP_NET_RAW"] ++ lib.optionals hasManagedPolicy ["CAP_NET_ADMIN"];
+              CapabilityBoundingSet = ["CAP_NET_RAW"] ++ lib.optionals hasManagedPolicy ["CAP_NET_ADMIN"];
 
               # Hardening
               NoNewPrivileges = true;
@@ -307,7 +349,7 @@
               ProtectKernelModules = true;
               ProtectControlGroups = true;
               # AF_UNIX needed for the kea hook classification/cmd socket.
-              RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"] ++ lib.optionals (cfg.printerConfig != null) ["AF_NETLINK"];
+              RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"] ++ lib.optionals hasManagedPolicy ["AF_NETLINK"];
               LockPersonality = true;
               RestrictRealtime = true;
               SystemCallFilter = ["@system-service" "@network-io"];

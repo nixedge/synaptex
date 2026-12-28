@@ -1,6 +1,6 @@
 # Managed 3D printers
 
-The router accepts shared printer network configuration through `--printer-config` / `SYNAPTEX_ROUTER_PRINTER_CONFIG`. On NixOS set `services.synaptex-router.printerConfig` to the JSON file. Start with [the network context example](../examples/printer-network.json), leaving `printers` empty for CLI registration. Its placeholder interface/domain and unverified-allocation flag deliberately prevent deployment without network inspection.
+Printers use Synaptex's existing managed allocator and persistent device state, like other managed device types. Register their profile and permissions through the CLI. There is no printer configuration file, deployment printer list or allocation-verification flag.
 
 This feature was implemented in the Synaptex checkout. Deployment lives separately in `/home/sam/home/network`; use [the deployment prompt](../specs/001-managed-3d-printers/deployment-prompt.md). No live router settings or printer firmware were changed here.
 
@@ -21,23 +21,37 @@ Leave `--managed-ip` unset to allocate an unused managed address. Identity, prof
 
 The `rinkhals` profile enables web/Moonraker TCP 80/7125; it does not install printer apps. Use repeated `--printing-client` CIDRs for printing permissions. Optional `--camera` enables TCP 8080 for printing clients. Optional `--ssh` requires at least one `--administration-client` CIDR and enables TCP 22 only for those sources. Repeat registration with the complete desired permissions to update them: omitted camera/SSH flags disable those options. `--firmware` optionally records the installed version; the profile never guesses it. Native Anycubic, discovery, compatibility API TCP 71 and alternate frontends 4408/4409 are not enabled by this profile.
 
-Legacy [per-printer JSON declarations](../examples/kobra-s1.json) are imported into persistent state on startup. Removing an imported entry from JSON preserves its saved identity and protections. Remove the deployment entry and restart before changing that printer through the CLI; conflicting declarations fail instead of overwriting saved state. Disabling the shared printer configuration while printer records remain is refused. There is no automatic decommission/delete operation.
+Existing state-owned printers retain their settings without a file. Original printer DB records that lack persisted client permissions migrate with no client grants and disabled optional capabilities, preserving UUID/address and isolation. Re-register those printers to supply explicit permissions. Removing required shared router settings while printers remain is refused. There is no automatic decommission/delete operation.
+
+## Shared router settings
+
+The existing `managedSubnet`, `managedHostStart`, `managedHostEnd`, Kea socket/subnet/relay and discovery settings remain in use. Policy enforcement also needs the actual L2 interface and local router/DNS context. Configure those once for the managed network using ordinary router options, for example:
+
+```nix
+services.synaptex-router.managedInterface = "br-iot"; # use the actual managed interface
+```
+
+`managedRouterAddress` defaults to the sole IPv4 address belonging to `managedSubnet` on that interface in `networking.interfaces`. `localDomain` defaults to `networking.domain`. Set either shared option explicitly when those sources are absent or ambiguous (for example, networkd/dynamic addressing); no gateway or domain is guessed. The discovery `interfaces` list does not identify the enforcement interface. Managed policy requires existing Kea integration and `networking.nftables.enable`; the module supplies nftables, NET_ADMIN and AF_NETLINK permissions. A generic-only deployment needs none of this policy context and installs no printer rules.
+
+`managedExcludedIPs` applies to every managed device type, not just printers. Populate it with individual managed-range addresses used by external reservations or overlapping dynamic pools. Existing DB assignments are backfilled before allocating, and exclusions cannot take an assigned address. A configured router address inside the pool is also excluded automatically. Exclusions persist conservatively; removing an address from this option does not automatically free its previously reserved allocator entry. Verify the external pool inventory when deploying; Synaptex does not discover Kea pool overlaps automatically.
+
+Direct daemon equivalents are `--managed-interface`, `--managed-router-address`, `--local-domain`, and repeated/comma-separated `--managed-excluded-ip`. Existing stored printers require the shared policy context on restart; a new printer request without it fails before saving settings or allocating an address.
 
 ## Configuration and identity
 
 - Reuse the existing IoT network, `10.40.8.x`; do not use the historical LAN address `10.40.33.197` as the reservation.
-- Confirm the actual router IPv4, managed pool, interface and Kea subnet ID. List every address inside the managed range occupied by external reservations or dynamic pools in `excluded_ips`. The entire overlapping dynamic pool must be excluded, not just active leases. Set `allocation_inventory_verified` only after checking these. Synaptex's persisted managed allocations are preserved/backfilled automatically.
-- Use the existing local DNS domain, without a trailing dot. Do not deploy `replace.invalid` or invent a new domain.
+- Confirm the actual router IPv4, managed pool, interface and Kea subnet ID. List every address inside the managed range occupied by external reservations or dynamic pools in `managedExcludedIPs`. The entire overlapping dynamic pool must be excluded, not just active leases. Synaptex's persisted managed allocations are preserved/backfilled automatically.
+- Use the existing local DNS domain, without a trailing dot; reuse `networking.domain` where available.
 - Define printers by unique name and unicast MAC. A UUID and the first free managed IPv4 are retained by MAC. The reservation, hostname, firewall and status derive from that record. `3d-printer` is a separate device type, with general `Isolated` policy; capabilities do not grant egress.
 - `printing_clients` and `administration_clients` accept explicit IPv4 CIDRs. The owner designated LAN `10.40.33.0/24`; settings stay separate so administration can be narrowed later. Empty lists deny access. No IPv6 clients/AAAA records are offered while printer IPv6 is disabled.
-- Disabling the shared configuration while printers remain is refused. Removing a legacy JSON declaration preserves its state-owned printer. Old protections remain on a normal daemon exit. Decommission with the printer disconnected; reconcile DB identity/allocation/settings, Kea, DNS, and owned rules deliberately. There is no automatic delete/release API for isolated printers.
+- Removing required shared network settings while printers remain is refused. Old protections remain on a normal daemon exit. Decommission with the printer disconnected; reconcile DB identity/allocation/settings, Kea, DNS, and owned rules deliberately. There is no automatic delete/release API for isolated printers.
 
 ## Effective policy
 
 | Capability | Allowed client traffic | Default |
 |---|---|---|
 | General isolation | No initiated forwarding; router DHCP, DNS TCP/UDP 53, NTP UDP 123 only | Always |
-| `moonraker` | Printing clients → TCP 80 and 7125 | Off for new types; on in Kobra example |
+| `moonraker` | Printing clients → TCP 80 and 7125 | Enabled by explicit `rinkhals` profile |
 | `camera` | Printing clients → TCP 8080 | Off |
 | `anycubic_native` | Printing clients → candidate TCP 9883 and 18910, requiring `native_ports_verified` | Off pending actual firmware verification |
 | `ssh` | Administration clients → TCP 22 | Off |
@@ -48,7 +62,7 @@ The owned inet table filters printer input/forward/output traffic by reserved IP
 
 No WAN forwards, UPnP mappings, multicast reflectors, discovery relays, alternate frontends (4408/4409), VNC, ADB, installer SSH, additional camera ports, or native video ports are enabled. Optional services must also be enabled deliberately on the printer itself.
 
-The complete nft batch replaces only `inet synaptex_printers` and `netdev synaptex_printers_ipv6` atomically. Other router chains still run and may deny allowed traffic: the deployment must reconcile its existing forward/input policy without weakening printer drops. Runtime setup runs before pushing printer reservations. Missing capabilities/nft/kernel/interface support abort startup rather than reporting success. Keep the printer disconnected until boot/reload enforcement is integrated and verified.
+The complete nft batch replaces only `inet synaptex_printers` and `netdev synaptex_printers_ipv6` atomically. Other router chains still run and may deny allowed traffic: the deployment must reconcile its existing forward/input policy without weakening printer drops. Runtime setup runs before pushing printer reservations. Missing capabilities/nft/kernel/interface support abort restoration of persisted printers, or fail a new registration, rather than reporting success. With no stored printers no empty nft tables are installed. Keep the printer disconnected until boot/reload enforcement is integrated and verified.
 
 ### Same-subnet limitation and reload ownership
 

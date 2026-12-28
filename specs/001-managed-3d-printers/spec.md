@@ -4,6 +4,8 @@ Feature Branch: `001-managed-3d-printers` | Created: 2026-10-27 | Status: Specif
 
 Revision: 2026-12-28 — stateful CLI registration and a Rinkhals printing profile implemented locally. This revision supersedes the original configuration-only registration design; see the updated plan/data-model extension and validation record. Live deployment remains pending.
 
+Further clarification implemented (2026-12-28): no `printerConfig` file, deployment printer list, or printer-only allocation verification flag is required. Printers use the existing managed allocator/state. Shared router options supply enforcement context; pool exclusions apply equally to all managed device types. Stored identities, allocations and permissions from the earlier local commits are preserved.
+
 ## User scenarios and testing
 
 ### US1 — Register an isolated printer (P1)
@@ -65,7 +67,9 @@ Acceptance:
 - FR-014: Omitted managed IP requests automatic allocation from the configured managed range. Exclude existing Synaptex allocations and deployment-verified external reservations/dynamic pools. Repeated registration preserves an existing assignment; a conflicting explicit address fails without altering the other device.
 - FR-015: The `rinkhals` profile enables TCP 80/7125 for printing; optional camera TCP 8080 and administration SSH TCP 22 require independent explicit enablement. Profile selection does not install or enable printer-side apps. Extra Rinkhals services, including compatibility API TCP 71 and alternate frontends TCP 4408/4409, remain closed in this profile.
 - FR-016: Failed firewall application must not publish a newly usable printer reservation or return successful enforced status. Persisted pending operations must recover safely after restart. DHCP/DNS failures must remain visible without removing isolation. Concurrent changes must not lose another printer's rules.
-- FR-017: Existing Alexa/Tuya/Bond registration and stored records retain their behavior. A previously protected printer cannot be downgraded through generic registration or direct reservation APIs. Existing configuration-managed printer identities require a defined, conflict-checked transition to state ownership.
+- FR-017: Existing Alexa/Tuya/Bond registration and stored records retain their behavior. A previously protected printer cannot be downgraded through generic registration or direct reservation APIs. Existing printer identities retain their UUID/address when adopting state ownership; missing permissions receive no inferred grants.
+- FR-018: Register and restore printers without any printer configuration file or deployment-side device declaration. Use the existing managed subnet/range and database; generic registration and discovery respect the same shared exclusions. Shared interface/router-address/domain options provide only network context, never printer identities or capabilities. Reuse NixOS domain and an unambiguous configured interface address instead of requiring duplicate values. Missing enforcement context must reject printer registration before saving/allocating/publishing it, while an unchanged generic-only deployment continues to work. Persisted printers must never silently start without protection.
+- FR-019: Existing state-owned printers retain their settings without a file. Older printer DB records lacking source permissions migrate with no client grants, retaining UUID/address and isolation; the CLI can then supply explicit permissions. No permission may be guessed from missing data.
 
 ## Key entities
 
@@ -75,7 +79,7 @@ Managed printer identity; IoT network context (subnet, interface/relay, DHCP poo
 
 Pool exhaustion; conflicting static reservations; simultaneous registrations; stale observed IP on trusted LAN; spoofed/changed printer IP; unknown IPv6 address; DHCP unavailable; firewall reload/reboot; retained existing conntrack sessions; AP-local traffic; DNS update failure; malformed input; duplicate name/MAC; disabled camera or SSH; native discovery crossing VLAN boundaries.
 
-Additional CLI cases: retry after allocation but before policy/reservation completion; concurrent printer policy changes; promotion of an already registered generic device; conflicting persisted and deployment declarations; unsupported firmware profile; missing shared network context; existing protection during a failed update.
+Additional CLI cases: retry after allocation but before policy/reservation completion; concurrent printer policy changes; promotion of an already registered generic device; legacy records missing client permissions; unsupported firmware profile; missing shared network context; existing protection during a failed update.
 
 ## Success criteria
 

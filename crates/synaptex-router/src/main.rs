@@ -7,7 +7,7 @@ mod printer;
 mod rpc;
 mod tls;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::{Ipv4Addr, SocketAddr}, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -83,13 +83,41 @@ struct Args {
     #[arg(long, env = "SYNAPTEX_ROUTER_MANAGED_HOST_END", default_value = "223")]
     managed_host_end: u8,
 
-    /// Managed printer configuration; requires nftables and CAP_NET_ADMIN.
-    #[arg(long, env = "SYNAPTEX_ROUTER_PRINTER_CONFIG")]
-    printer_config: Option<PathBuf>,
+    /// L2 interface for enforcing managed-device network policy (not the discovery interface list).
+    #[arg(long, env = "SYNAPTEX_ROUTER_MANAGED_INTERFACE")]
+    managed_interface: Option<String>,
+
+    /// Router's IPv4 address on the managed-device network (DHCP/DNS/NTP endpoint).
+    #[arg(long, env = "SYNAPTEX_ROUTER_MANAGED_ROUTER_ADDRESS")]
+    managed_router_address: Option<Ipv4Addr>,
+
+    /// Existing local DNS domain for managed device names, without a trailing dot.
+    #[arg(long, env = "SYNAPTEX_ROUTER_LOCAL_DOMAIN")]
+    local_domain: Option<String>,
+
+    /// Managed-pool address used externally; repeat or supply comma-separated addresses.
+    #[arg(long = "managed-excluded-ip", env = "SYNAPTEX_ROUTER_MANAGED_EXCLUDED_IPS", value_delimiter = ',')]
+    managed_excluded_ips: Vec<Ipv4Addr>,
 
     /// Hosts export for the deployment's existing local DNS resolver.
     #[arg(long, default_value = "/run/synaptex-router/printers.hosts", env = "SYNAPTEX_ROUTER_PRINTER_DNS_HOSTS")]
     printer_dns_hosts: PathBuf,
+}
+
+impl Args {
+    fn managed_network(&self) -> Result<Option<printer::Config>> {
+        match (&self.managed_interface, self.managed_router_address, &self.local_domain) {
+            (Some(interface), Some(router), Some(domain)) => {
+                let context = printer::Config::network(interface.clone(), router, domain.clone());
+                context.validate()?;
+                anyhow::ensure!(self.kea_socket.is_some() && self.kea_subnet_id > 0,
+                    "managed-device policy requires a Kea socket and subnet ID");
+                Ok(Some(context))
+            }
+            (None, None, _) => Ok(None), // Generic devices do not require policy context.
+            _ => anyhow::bail!("set --managed-interface, --managed-router-address and --local-domain together for managed-device policy"),
+        }
+    }
 }
 
 // ─── Entry point ─────────────────────────────────────────────────────────────
@@ -143,14 +171,14 @@ async fn main() -> Result<()> {
             .context("open router db trees")?
     );
 
-    // Install isolation before any reservation is pushed to Kea.
-    let printers = if let Some(path) = &args.printer_config {
-        anyhow::ensure!(args.kea_socket.is_some() && args.kea_subnet_id > 0,
-            "managed printers require a Kea socket and subnet ID");
-        Some(Arc::new(printer::Runtime::start(path, &args.printer_dns_hosts, &router_db).await?))
+    let network = args.managed_network()?;
+    router_db.configure_pool(&args.managed_excluded_ips, args.managed_router_address)?;
+    // Restore state-owned isolation before any reservation is pushed to Kea.
+    let printers = if let Some(network) = network {
+        Some(Arc::new(printer::Runtime::start(network, &args.printer_dns_hosts, &router_db).await?))
     } else {
         anyhow::ensure!(router_db.printer_settings()?.is_empty() && !router_db.list_all()?.iter().any(|d| matches!(d.kind, db::DeviceKind::Printer3d { .. })),
-            "persisted printers require --printer-config; decommission explicitly before disabling isolation");
+            "persisted printers require --managed-interface, --managed-router-address and --local-domain; restore shared policy settings before startup");
         None
     };
 
@@ -229,4 +257,38 @@ async fn main() -> Result<()> {
         .context("gRPC server error")?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_startup_needs_no_policy_context_or_configuration_file() {
+        let args = Args::try_parse_from(["synaptex-router"]).unwrap();
+        assert!(args.managed_network().unwrap().is_none());
+        let args = Args::try_parse_from(["synaptex-router", "--local-domain", "home.arpa"]).unwrap();
+        assert!(args.managed_network().unwrap().is_none());
+    }
+
+    #[test]
+    fn shared_policy_arguments_validate_dependencies_without_a_file() {
+        let args = Args::try_parse_from([
+            "synaptex-router", "--managed-interface", "br-iot", "--managed-router-address", "10.40.8.1",
+            "--local-domain", "home.arpa", "--kea-socket", "/run/synaptex-router/kea-hook.sock",
+            "--kea-subnet-id", "10408", "--managed-excluded-ip", "10.40.8.21,10.40.8.22",
+            "--managed-excluded-ip", "10.40.8.23",
+        ]).unwrap();
+        let context = args.managed_network().unwrap().unwrap();
+        assert_eq!(context.iot_interface, "br-iot");
+        assert_eq!(context.router_ipv4, Ipv4Addr::new(10, 40, 8, 1));
+        assert_eq!(context.local_domain, "home.arpa");
+        assert_eq!(args.managed_excluded_ips.len(), 3);
+        let args = Args::try_parse_from(["synaptex-router", "--managed-interface", "br-iot"]).unwrap();
+        assert!(args.managed_network().is_err());
+        let args = Args::try_parse_from([
+            "synaptex-router", "--managed-interface", "br-iot", "--managed-router-address", "10.40.8.1", "--local-domain", "home.arpa",
+        ]).unwrap();
+        assert!(args.managed_network().unwrap_err().to_string().contains("Kea"));
+    }
 }

@@ -6,6 +6,13 @@ Revision status (2026-12-28): T001–T014 cover the original implementation. Exe
 
 ## Stateful registration extension
 
+Follow-up correction:
+
+- [x] T020 Remove printer-file startup/deployment options; add typed shared router interface/address/domain options and NixOS defaults.
+- [x] T021 Initialize shared allocator exclusions for every device; restore printer settings directly from DB and migrate legacy records without granting missing permissions.
+- [x] T022 Validate file-free CLI/startup, generic compatibility, shared exclusions, restrictive migration and existing lifecycle tests through Nix; evaluate NixOS service defaults and permissions.
+- [x] T023 Replace obsolete JSON examples/handoff instructions, reconcile feature artifacts and record checks/remaining live acceptance work.
+
 - [x] T015 Add additive typed printer registration/inventory contract; thread CLI profile/source/capability flags through core REST while preserving generic callers.
 - [x] T016 Add durable desired printer settings and stable pending identities, collision/address validation and legacy configuration import; allow shared-context-only configuration.
 - [x] T017 Implement serialized whole-printer reconciliation with policy-before-DHCP publication, restart/reconnect recovery, generic downgrade guards and discovery coordination.
@@ -27,7 +34,7 @@ Revision status (2026-12-28): T001–T014 cover the original implementation. Exe
 ## US2 — Capability access
 
 - [x] T007 Implement separate printing/admin sources and explicit Moonraker, camera, native Anycubic, and SSH port sets in `printer.rs`.
-- [x] T008 Wire config/startup and NixOS permissions/executable/dependencies in `main.rs` and `flake/nixosModules/synaptex-router.nix`; add `examples/kobra-s1.json`.
+- [x] T008 Wire original config/startup and NixOS permissions/executable/dependencies in `main.rs` and `flake/nixosModules/synaptex-router.nix`; the original JSON example was retired by T020–T023.
 
 ## US3 — Status and deployment handoff
 

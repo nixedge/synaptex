@@ -1,6 +1,19 @@
 # Implementation validation
 
-## Stateful CLI extension — 2026-12-28
+## File-free router context correction — 2026-12-28
+
+Implemented locally; no push or live deployment performed. `printerConfig`, its daemon option/environment variable, allocation-verification flag and deployment JSON examples are removed. CLI registration remains unchanged. Existing state-owned permissions/addresses are retained; original printer DB records missing permissions migrate with no client grants and can be updated through the CLI. Shared network context and pool exclusions use normal router options.
+
+Passed:
+
+- `nix develop --command cargo test -p synaptex-router -p synaptex-core -p synaptex-cli`: 24 tests (21 router, 1 core, 2 CLI). Additional coverage verifies generic startup without policy context/files, shared daemon argument/dependency validation, rejection of a new printer without allocating/saving when context is missing, DB-only policy restoration, no nft transaction for empty printer state, restrictive migration preserving UUID/address, and allocator exclusions/gateway protection shared by Alexa/Bond/Tuya/printers.
+- `nix develop --command cargo check -p synaptex-router -p synaptex-core -p synaptex-cli`.
+- `nix eval --impure --json --file tests/router-network.nix`: NixOS reuses the configured interface address and `networking.domain`, emits shared context/exclusion arguments, rejects ambiguous/missing context, allows explicit address overrides, and supplies nftables/NET_ADMIN/AF_NETLINK only with managed policy context. The generic service retains its prior privilege set and no printer-file option exists.
+- `git diff --check`. Printer source formatted with Nix-provided rustfmt. No whole-workspace formatting/clippy result is claimed.
+
+The existing unused `RouterDb::release_ip` warning remains. No kernel packet tests, real reservation/allocation, deployed DNS/firewall/AP changes or printing were performed. T014 and the live acceptance matrix remain pending. External DHCP pool overlap still requires deployment inspection; the daemon applies declared shared exclusions but does not discover that inventory automatically.
+
+## Stateful CLI extension — historical verification, 2026-12-28
 
 Implemented locally; no push or live deployment performed. No real DHCP reservation or managed address was created by this work.
 

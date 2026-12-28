@@ -189,6 +189,38 @@ impl RouterDb {
 
     // ── IP allocator ──────────────────────────────────────────────────────────
 
+    /// Initialize the common managed pool before starting any device writers.
+    /// Existing allocations win over configuration changes; exclusions never steal them.
+    pub fn configure_pool(&self, exclusions: &[Ipv4Addr], router: Option<Ipv4Addr>) -> Result<()> {
+        for device in self.list_all()? {
+            if let Some(ip) = &device.managed_ip {
+                self.reserve_ip(ip, &device.device_id)?;
+            }
+        }
+        let mut excluded = exclusions.to_vec();
+        if let Some(router) = router {
+            self.validate_router_address(router)?;
+            if (self.managed_host_start..=self.managed_host_end).contains(&router.octets()[3]) {
+                excluded.push(router);
+            }
+        }
+        for ip in &excluded {
+            self.check_available_ip(&ip.to_string(), Some("external-reservation"))?;
+        }
+        for ip in excluded {
+            self.reserve_ip(&ip.to_string(), "external-reservation")?;
+        }
+        self.flush()
+    }
+
+    pub fn validate_router_address(&self, router: Ipv4Addr) -> Result<()> {
+        anyhow::ensure!(router.octets()[..3] == self.managed_subnet,
+            "managed router address must belong to the configured managed subnet");
+        anyhow::ensure!(![0, 255].contains(&router.octets()[3]),
+            "managed router address must be a host address");
+        Ok(())
+    }
+
     pub fn printer_settings(&self) -> Result<Vec<crate::printer::StoredPrinter>> {
         self.printer_settings.iter().map(|entry| {
             let (_, value) = entry?;
@@ -292,6 +324,26 @@ impl RouterDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_pool_exclusions_protect_generic_devices_and_persist_after_reopen() {
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        {
+            let db = RouterDb::open(&sled, [10,40,8], 21,25).unwrap();
+            db.configure_pool(&["10.40.8.22".parse().unwrap()], Some("10.40.8.21".parse().unwrap())).unwrap();
+            assert_eq!(db.allocate_ip("alexa-id").unwrap(), Ipv4Addr::new(10,40,8,23));
+            assert!(db.reserve_ip("10.40.8.22", "bond-id").is_err());
+            assert!(db.reserve_ip("10.40.8.21", "tuya-id").is_err());
+            assert!(db.configure_pool(&["10.40.8.23".parse().unwrap()], None).is_err());
+            assert_eq!(db.allocate_ip("alexa-id").unwrap(), Ipv4Addr::new(10,40,8,23));
+            assert!(db.configure_pool(&["10.40.33.22".parse().unwrap()], None).is_err());
+            assert!(db.configure_pool(&[], Some("10.40.33.1".parse().unwrap())).is_err());
+            db.flush().unwrap();
+        }
+        let db = RouterDb::open(&sled, [10,40,8], 21,25).unwrap();
+        db.configure_pool(&[], None).unwrap();
+        assert_eq!(db.allocate_ip("bond-id").unwrap(), Ipv4Addr::new(10,40,8,24));
+    }
 
     #[test]
     fn existing_postcard_variant_and_record_still_decode() {
