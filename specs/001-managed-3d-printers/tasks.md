@@ -2,6 +2,16 @@
 
 Prerequisites: spec.md, plan.md, research.md, data-model.md.
 
+Revision status (2026-12-28): T001–T014 cover the original implementation. Execute the stateful extension sequentially after reviewing the revised spec/plan/data model.
+
+## Stateful registration extension
+
+- [x] T015 Add additive typed printer registration/inventory contract; thread CLI profile/source/capability flags through core REST while preserving generic callers.
+- [x] T016 Add durable desired printer settings and stable pending identities, collision/address validation and legacy configuration import; allow shared-context-only configuration.
+- [x] T017 Implement serialized whole-printer reconciliation with policy-before-DHCP publication, restart/reconnect recovery, generic downgrade guards and discovery coordination.
+- [x] T018 Add meaningful lifecycle, policy, compatibility, CLI/API validation and failure-order tests; run affected checks through Nix.
+- [x] T019 Update quickstart, examples, deployment handoff and status documentation; record actual checks and remaining live acceptance work.
+
 ## Setup
 
 - [x] T001 Inspect existing router/device/DHCP/firewall/status abstractions and bootstrap `.specify`, constitution, and project `AGENTS.md`.

@@ -3,7 +3,7 @@ use std::{collections::HashSet, net::Ipv4Addr, path::Path, process::Stdio};
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
 
 use crate::db::{DeviceKind, NetPolicy, RouterDb, RouterDevice};
 
@@ -46,12 +46,14 @@ impl Capabilities {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Printer {
     pub name: String,
     pub mac: String,
     pub firmware: String,
+    #[serde(default)]
+    pub profile: String,
     #[serde(default)]
     pub capabilities: Capabilities,
     #[serde(default)]
@@ -61,6 +63,48 @@ pub struct Printer {
     /// Must be established against this device/firmware, not inferred from its type.
     #[serde(default)]
     pub native_ports_verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredPrinter {
+    pub printer: Printer,
+    pub managed_ip: Option<String>,
+}
+
+impl Printer {
+    pub fn from_registration(
+        mac: &str,
+        r: &synaptex_router_proto::PrinterRegistration,
+    ) -> Result<Self> {
+        ensure!(
+            r.profile == "rinkhals",
+            "unsupported printer profile; expected rinkhals"
+        );
+        ensure!(
+            !r.printing_clients.is_empty(),
+            "Rinkhals requires explicit printing clients"
+        );
+        ensure!(
+            !r.ssh || !r.administration_clients.is_empty(),
+            "SSH requires explicit administration clients"
+        );
+        Ok(Self {
+            name: r.name.clone(),
+            mac: mac.to_ascii_lowercase(),
+            firmware: r.firmware.clone(),
+            profile: r.profile.clone(),
+            printing_clients: r.printing_clients.clone(),
+            administration_clients: r.administration_clients.clone(),
+            native_ports_verified: false,
+            capabilities: Capabilities {
+                moonraker: true,
+                camera: r.camera,
+                ssh: r.ssh,
+                anycubic_native: false,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,6 +117,7 @@ pub struct Config {
     pub excluded_ips: Vec<Ipv4Addr>,
     /// Explicit operator confirmation that the pool was checked against deployment.
     pub allocation_inventory_verified: bool,
+    #[serde(default)]
     pub printers: Vec<Printer>,
 }
 
@@ -121,10 +166,6 @@ impl Config {
             self.allocation_inventory_verified,
             "verify external reservations and dynamic pools before allocation"
         );
-        ensure!(
-            !self.printers.is_empty(),
-            "printer configuration must not be empty; removal needs an explicit decommission plan"
-        );
         let mut names = HashSet::new();
         let mut macs = HashSet::new();
         for p in &self.printers {
@@ -133,6 +174,10 @@ impl Config {
                 "invalid printer DNS name"
             );
             ensure!(valid_mac(&p.mac), "invalid unicast printer MAC");
+            ensure!(
+                p.profile.is_empty() || p.profile == "rinkhals",
+                "unsupported printer profile"
+            );
             ensure!(
                 names.insert(p.name.clone()) && macs.insert(p.mac.to_ascii_lowercase()),
                 "duplicate printer name or MAC"
@@ -175,9 +220,32 @@ impl Config {
                 .as_ref()
                 .map(|d| d.device_id.clone())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            // Persist identity before allocation so interrupted attempts reuse its owner ID.
+            let pending = RouterDevice {
+                device_id: device_id.clone(),
+                mac: p.mac.to_ascii_uppercase(),
+                ip: existing.as_ref().map(|d| d.ip.clone()).unwrap_or_default(),
+                managed_ip: existing.as_ref().and_then(|d| d.managed_ip.clone()),
+                kind: DeviceKind::Printer3d {
+                    name: p.name.clone(),
+                    firmware: p.firmware.clone(),
+                    capabilities: p.capabilities.clone(),
+                },
+                net_policy: NetPolicy::Isolated,
+            };
+            db.upsert(&pending)?;
+            db.flush()?;
             let ip = match existing.as_ref().and_then(|d| d.managed_ip.as_ref()) {
                 Some(ip) => db.reserve_ip(ip, &device_id)?,
-                None => db.allocate_ip(&device_id)?,
+                None => match db
+                    .printer_settings()?
+                    .iter()
+                    .find(|s| s.printer.mac.eq_ignore_ascii_case(&p.mac))
+                    .and_then(|s| s.managed_ip.as_deref())
+                {
+                    Some(ip) => db.reserve_ip(ip, &device_id)?,
+                    None => db.allocate_ip(&device_id)?,
+                },
             };
             ensure!(
                 ip.octets()[..3] == self.router_ipv4.octets()[..3],
@@ -200,6 +268,7 @@ impl Config {
                 net_policy: NetPolicy::Isolated,
             };
             db.upsert(&d)?;
+            db.flush()?;
             devices.push(d);
         }
         Ok(devices)
@@ -266,10 +335,56 @@ impl Config {
 }
 
 pub struct Runtime {
-    pub config: Config,
+    context: Config,
+    declarations: Vec<Printer>,
     pub dns_hosts: std::path::PathBuf,
+    state: Mutex<Applied>,
+    backend: Box<dyn PolicyBackend>,
+}
+
+#[derive(Default)]
+struct Applied {
     expected_rules: Vec<serde_json::Value>,
     expected_hosts: String,
+    current: bool,
+}
+
+#[tonic::async_trait]
+trait PolicyBackend: Send + Sync {
+    async fn apply(&self, rules: &str) -> Result<Vec<serde_json::Value>>;
+    async fn current(&self) -> Result<Vec<serde_json::Value>>;
+}
+
+struct Nft;
+
+#[tonic::async_trait]
+impl PolicyBackend for Nft {
+    async fn apply(&self, rules: &str) -> Result<Vec<serde_json::Value>> {
+        let mut child = Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("start nft; managed printers require nftables and NET_ADMIN")?;
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(rules.as_bytes())
+            .await?;
+        let out = child.wait_with_output().await?;
+        ensure!(
+            out.status.success(),
+            "printer firewall transaction failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        live_tables().await
+    }
+
+    async fn current(&self) -> Result<Vec<serde_json::Value>> {
+        live_tables().await
+    }
 }
 
 async fn live_tables() -> Result<Vec<serde_json::Value>> {
@@ -292,60 +407,651 @@ impl Runtime {
     pub async fn start(path: &Path, hosts: &Path, db: &RouterDb) -> Result<Self> {
         let config: Config = serde_json::from_slice(&std::fs::read(path)?)
             .context("parse managed printer configuration")?;
+        Self::initialize(config, hosts, db, Box::new(Nft)).await
+    }
+
+    async fn initialize(
+        mut context: Config,
+        hosts: &Path,
+        db: &RouterDb,
+        backend: Box<dyn PolicyBackend>,
+    ) -> Result<Self> {
+        context.validate()?;
+        let stored = db.printer_settings()?;
+        let mut combined = context.clone();
+        for settings in &stored {
+            if !combined
+                .printers
+                .iter()
+                .any(|p| p.mac.eq_ignore_ascii_case(&settings.printer.mac))
+            {
+                combined.printers.push(settings.printer.clone());
+            }
+        }
+        combined.validate()?;
+        // A legacy declaration may be imported once; stale declarations cannot overwrite state.
+        for p in &context.printers {
+            if let Some(s) = stored
+                .iter()
+                .find(|s| s.printer.mac.eq_ignore_ascii_case(&p.mac))
+            {
+                let mut legacy = p.clone();
+                legacy.mac = legacy.mac.to_ascii_lowercase();
+                ensure!(s.printer == legacy, "printer {} conflicts with persisted settings; remove its deployment declaration before changing through CLI", p.mac);
+            }
+        }
+        let declarations = std::mem::take(&mut context.printers);
+        for mut p in declarations.clone() {
+            p.mac = p.mac.to_ascii_lowercase();
+            if !stored.iter().any(|s| s.printer.mac == p.mac) {
+                db.save_printer(&StoredPrinter {
+                    printer: p,
+                    managed_ip: None,
+                })?;
+            }
+        }
+        let runtime = Self {
+            context,
+            declarations,
+            dns_hosts: hosts.to_path_buf(),
+            state: Mutex::new(Applied::default()),
+            backend,
+        };
+        runtime.reconcile(db, None).await?;
+        Ok(runtime)
+    }
+
+    fn desired(&self, db: &RouterDb) -> Result<Config> {
+        let mut config = self.context.clone();
+        config.printers = db
+            .printer_settings()?
+            .into_iter()
+            .map(|s| s.printer)
+            .collect();
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Caller holds RouterDb::mutations across register/reconcile and DHCP publication.
+    pub async fn register(
+        &self,
+        db: &RouterDb,
+        kea: &crate::dhcp::KeaClient,
+        request: &synaptex_router_proto::RegisterDeviceRequest,
+    ) -> Result<RouterDevice> {
+        let settings = request
+            .printer
+            .as_ref()
+            .context("printer settings are required")?;
+        let printer = Printer::from_registration(&request.mac, settings)?;
+        if let Some(declaration) = self
+            .declarations
+            .iter()
+            .find(|p| p.mac.eq_ignore_ascii_case(&printer.mac))
+        {
+            let mut declaration = declaration.clone();
+            declaration.mac = declaration.mac.to_ascii_lowercase();
+            ensure!(declaration == printer, "remove the legacy printer declaration and restart before changing its state through CLI");
+        }
+        ensure!(
+            request.ip.is_empty() || request.ip.parse::<Ipv4Addr>().is_ok(),
+            "invalid observed IPv4 address"
+        );
+        let mut desired = self.desired(db)?;
+        desired
+            .printers
+            .retain(|p| !p.mac.eq_ignore_ascii_case(&printer.mac));
+        desired.printers.push(printer.clone());
+        desired.validate()?;
+        let existing = db.get_by_mac(&printer.mac)?;
+        if !request.managed_ip.is_empty() {
+            if let Some(ip) = existing.as_ref().and_then(|d| d.managed_ip.as_deref()) {
+                ensure!(
+                    ip == request.managed_ip,
+                    "printer already owns a different managed IP"
+                );
+            }
+            // Validate conflicts/range without claiming an address for a new identity.
+            db.check_available_ip(
+                &request.managed_ip,
+                existing.as_ref().map(|d| d.device_id.as_str()),
+            )?;
+        }
+        let previous = db
+            .printer_settings()?
+            .into_iter()
+            .find(|s| s.printer.mac == printer.mac);
+        if let Some(previous) = &previous {
+            ensure!(
+                previous
+                    .managed_ip
+                    .as_deref()
+                    .is_none_or(|ip| request.managed_ip.is_empty() || ip == request.managed_ip),
+                "pending printer already requested another IP"
+            );
+        }
+        let managed_ip = if request.managed_ip.is_empty() {
+            previous.and_then(|s| s.managed_ip)
+        } else {
+            Some(request.managed_ip.clone())
+        };
+        db.save_printer(&StoredPrinter {
+            printer,
+            managed_ip,
+        })?;
+        // Invalidate before any fallible work. Old rules remain if the atomic replacement fails.
+        self.reconcile(db, Some(kea)).await?;
+        let mut device = db
+            .get_by_mac(&request.mac)?
+            .context("printer identity missing after reconciliation")?;
+        if !request.ip.is_empty() {
+            device.ip = request.ip.clone();
+            db.upsert(&device)?;
+            db.flush()?;
+        }
+        Ok(device)
+    }
+
+    pub async fn reconcile(
+        &self,
+        db: &RouterDb,
+        kea: Option<&crate::dhcp::KeaClient>,
+    ) -> Result<()> {
+        let mut applied = self.state.lock().await;
+        applied.current = false;
+        let config = self.desired(db)?;
         let devices = config.register(db)?;
         let rules = config.ruleset(&devices);
-        let mut child = Command::new("nft")
-            .args(["-f", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("start nft; managed printers require nftables and NET_ADMIN")?;
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(rules.as_bytes())
-            .await?;
-        let out = child.wait_with_output().await?;
-        ensure!(
-            out.status.success(),
-            "printer firewall transaction failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let expected_rules = live_tables().await?;
-        let temporary = hosts.with_extension("hosts.tmp");
-        let expected_hosts = config.hosts(&devices);
-        std::fs::write(&temporary, &expected_hosts)?;
-        std::fs::rename(&temporary, hosts)?;
-        // Also export the exact applied rules for deployment reload ownership.
-        std::fs::write(hosts.with_extension("nft"), rules)?;
-        Ok(Self {
-            config,
-            dns_hosts: hosts.to_path_buf(),
-            expected_rules,
-            expected_hosts,
-        })
+        let expected = self.backend.apply(&rules).await?;
+        let hosts = config.hosts(&devices);
+        atomic_export(&self.dns_hosts.with_extension("nft"), &rules)?;
+        atomic_export(&self.dns_hosts, &hosts)?;
+        applied.expected_rules = expected;
+        applied.expected_hosts = hosts;
+        applied.current = true;
+        if let Some(kea) = kea {
+            for d in devices {
+                let DeviceKind::Printer3d { name, .. } = &d.kind else {
+                    unreachable!()
+                };
+                kea.reservation_add_named(
+                    &d.mac,
+                    d.managed_ip.as_deref().context("missing printer IP")?,
+                    name,
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn firewall_current(&self) -> bool {
-        live_tables()
-            .await
-            .is_ok_and(|tables| tables == self.expected_rules)
+        let applied = self.state.lock().await;
+        applied.current
+            && self
+                .backend
+                .current()
+                .await
+                .is_ok_and(|tables| tables == applied.expected_rules)
     }
 
     pub fn fqdn(&self, name: &str) -> String {
-        format!("{name}.{}", self.config.local_domain)
+        format!("{name}.{}", self.context.local_domain)
     }
 
-    pub fn dns_export_current(&self) -> bool {
-        std::fs::read_to_string(&self.dns_hosts).is_ok_and(|s| s == self.expected_hosts)
+    pub async fn dns_export_current(&self) -> bool {
+        let applied = self.state.lock().await;
+        applied.current
+            && std::fs::read_to_string(&self.dns_hosts).is_ok_and(|s| s == applied.expected_hosts)
     }
+}
+
+fn atomic_export(path: &Path, contents: &str) -> Result<()> {
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, contents)?;
+    std::fs::rename(temporary, path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    #[derive(Default)]
+    struct FakePolicy {
+        fail: bool,
+        rules: String,
+        events: Vec<String>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeNft(Arc<StdMutex<FakePolicy>>);
+
+    #[tonic::async_trait]
+    impl PolicyBackend for FakeNft {
+        async fn apply(&self, rules: &str) -> Result<Vec<serde_json::Value>> {
+            let mut state = self.0.lock().unwrap();
+            state.events.push("nft".into());
+            ensure!(!state.fail, "injected nft failure");
+            state.rules = rules.to_string();
+            Ok(vec![serde_json::json!({"rules": rules})])
+        }
+
+        async fn current(&self) -> Result<Vec<serde_json::Value>> {
+            Ok(vec![
+                serde_json::json!({"rules": self.0.lock().unwrap().rules}),
+            ])
+        }
+    }
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("synaptex-printer-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn request(mac: &str, name: &str) -> synaptex_router_proto::RegisterDeviceRequest {
+        synaptex_router_proto::RegisterDeviceRequest {
+            mac: mac.into(),
+            kind: "3d-printer".into(),
+            printer: Some(synaptex_router_proto::PrinterRegistration {
+                name: name.into(),
+                profile: "rinkhals".into(),
+                printing_clients: vec!["10.40.33.0/24".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn context() -> Config {
+        let mut c = config();
+        c.printers.clear();
+        c
+    }
+
+    async fn hook(
+        fake: FakeNft,
+        hosts: std::path::PathBuf,
+        reject: bool,
+    ) -> (crate::dhcp::KeaClient, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (router, hook) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = router.into_split();
+        let cmd = crate::kea::CmdState::default();
+        *cmd.lock().await = Some(crate::kea::CmdConn {
+            write,
+            lines: BufReader::new(read).lines(),
+        });
+        let worker = tokio::spawn(async move {
+            let (read, mut write) = hook.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let command: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(command["cmd"], "reservation-add");
+                let ip = command["ip"].as_str().unwrap();
+                let name = command["hostname"].as_str().unwrap();
+                {
+                    let mut policy = fake.0.lock().unwrap();
+                    assert!(policy.rules.contains(ip), "DHCP publication before policy");
+                    assert!(
+                        std::fs::read_to_string(&hosts)
+                            .unwrap()
+                            .contains(&format!("{ip} {name}.home.arpa")),
+                        "DHCP before DNS export"
+                    );
+                    policy.events.push(format!("dhcp:{name}:{ip}"));
+                }
+                let response = if reject {
+                    b"{\"result\":1,\"text\":\"injected DHCP failure\"}\n".as_slice()
+                } else {
+                    b"{\"result\":0}\n".as_slice()
+                };
+                if write.write_all(response).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (crate::dhcp::KeaClient::new(cmd, 10408), worker)
+    }
+
+    #[tokio::test]
+    async fn registration_retries_restart_and_second_printer_preserve_identity_and_policy() {
+        let directory = TestDir::new();
+        let fake = FakeNft::default();
+        let hosts = directory.0.join("printers.hosts");
+        let first;
+        {
+            let sled = sled::open(directory.0.join("db")).unwrap();
+            let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+            let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+                .await
+                .unwrap();
+            let (kea, worker) = hook(fake.clone(), hosts.clone(), false).await;
+            let r = request("70:68:71:9b:56:e0", "kobra-s1");
+            first = runtime.register(&db, &kea, &r).await.unwrap();
+            assert_eq!(first.managed_ip.as_deref(), Some("10.40.8.22"));
+            assert_eq!(runtime.register(&db, &kea, &r).await.unwrap(), first);
+            let second = runtime
+                .register(&db, &kea, &request("70:68:71:9b:56:e2", "second"))
+                .await
+                .unwrap();
+            assert_eq!(second.managed_ip.as_deref(), Some("10.40.8.23"));
+            let rules = &fake.0.lock().unwrap().rules;
+            assert!(rules.contains("10.40.8.22") && rules.contains("10.40.8.23"));
+            assert!(rules.contains("tcp dport { 80, 7125 }"));
+            assert!(
+                !rules.contains("8080")
+                    && !rules.contains("9883")
+                    && !rules.contains("dport { 22 }")
+            );
+            drop(kea);
+            worker.abort();
+        }
+        let sled = sled::open(directory.0.join("db")).unwrap();
+        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+            .await
+            .unwrap();
+        assert_eq!(db.get_by_mac(&first.mac).unwrap().unwrap(), first);
+        assert_eq!(
+            db.printer_settings().unwrap()[0].printer.profile,
+            "rinkhals"
+        );
+        let (kea, worker) = hook(fake, hosts, false).await;
+        runtime.reconcile(&db, Some(&kea)).await.unwrap();
+        assert!(runtime.firewall_current().await);
+        drop(kea);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn policy_and_export_failures_do_not_publish_and_retry_reuses_pending_address() {
+        let directory = TestDir::new();
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let fake = FakeNft::default();
+        let hosts = directory.0.join("printers.hosts");
+        let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+            .await
+            .unwrap();
+        let disconnected = crate::dhcp::KeaClient::new(Default::default(), 10408);
+        fake.0.lock().unwrap().fail = true;
+        let r = request("70:68:71:9b:56:e0", "kobra-s1");
+        let error = runtime.register(&db, &disconnected, &r).await.unwrap_err();
+        assert!(error.to_string().contains("nft failure"));
+        let pending = db.get_by_mac(&r.mac).unwrap().unwrap();
+        assert!(!runtime.firewall_current().await);
+        assert!(fake
+            .0
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .all(|e| !e.starts_with("dhcp")));
+        fake.0.lock().unwrap().fail = false;
+        // Block the atomic hosts rename after nft succeeds.
+        std::fs::remove_file(&hosts).unwrap();
+        std::fs::create_dir(&hosts).unwrap();
+        assert!(runtime.register(&db, &disconnected, &r).await.is_err());
+        assert!(!runtime.firewall_current().await);
+        std::fs::remove_dir(&hosts).unwrap();
+        let (kea, worker) = hook(fake.clone(), hosts.clone(), true).await;
+        assert!(runtime
+            .register(&db, &kea, &r)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("injected DHCP failure"));
+        assert!(
+            runtime.firewall_current().await,
+            "DHCP failure must retain isolation"
+        );
+        drop(kea);
+        worker.abort();
+        let (kea, worker) = hook(fake.clone(), hosts, false).await;
+        assert_eq!(runtime.register(&db, &kea, &r).await.unwrap(), pending);
+        let state = fake.0.lock().unwrap();
+        let first_dhcp = state
+            .events
+            .iter()
+            .position(|e| e.starts_with("dhcp"))
+            .unwrap();
+        assert!(state.events[..first_dhcp].iter().all(|e| e == "nft"));
+        drop(state);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn promotion_preserves_address_and_invalid_requests_do_not_mutate_settings() {
+        let directory = TestDir::new();
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let original = RouterDevice {
+            device_id: "existing".into(),
+            mac: "70:68:71:9B:56:E0".into(),
+            ip: "10.40.8.99".into(),
+            managed_ip: Some("10.40.8.24".into()),
+            kind: DeviceKind::Other("other".into()),
+            net_policy: NetPolicy::Provisioned,
+        };
+        db.upsert(&original).unwrap();
+        let fake = FakeNft::default();
+        let hosts = directory.0.join("printers.hosts");
+        let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+            .await
+            .unwrap();
+        let (kea, worker) = hook(fake, hosts, false).await;
+        let r = request(&original.mac, "kobra-s1");
+        let promoted = runtime.register(&db, &kea, &r).await.unwrap();
+        assert_eq!(promoted.device_id, original.device_id);
+        assert_eq!(promoted.managed_ip, original.managed_ip);
+        let settings = db.printer_settings().unwrap();
+        let mut invalid = r.clone();
+        invalid.managed_ip = "10.40.8.23".into();
+        assert!(runtime.register(&db, &kea, &invalid).await.is_err());
+        invalid = request("70:68:71:9b:56:e2", "second");
+        invalid.managed_ip = "10.40.8.24".into();
+        assert!(runtime.register(&db, &kea, &invalid).await.is_err());
+        invalid.managed_ip.clear();
+        invalid.printer.as_mut().unwrap().name = "kobra-s1".into();
+        assert!(runtime.register(&db, &kea, &invalid).await.is_err());
+        invalid = r.clone();
+        invalid.printer.as_mut().unwrap().ssh = true;
+        assert!(runtime.register(&db, &kea, &invalid).await.is_err());
+        invalid.printer.as_mut().unwrap().profile = "unknown".into();
+        assert!(runtime.register(&db, &kea, &invalid).await.is_err());
+        assert_eq!(db.printer_settings().unwrap(), settings);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_rpc_registration_and_reconnect_recovery_keep_one_owner_per_address() {
+        use synaptex_router_proto::router_service_server::RouterService;
+        let directory = TestDir::new();
+        let fake = FakeNft::default();
+        let hosts = directory.0.join("printers.hosts");
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        let db = Arc::new(RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap());
+        let runtime = Arc::new(
+            Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+                .await
+                .unwrap(),
+        );
+        let (kea, worker) = hook(fake.clone(), hosts.clone(), false).await;
+        let (tx, _) = tokio::sync::broadcast::channel(4);
+        let service = crate::rpc::RouterServiceImpl {
+            db: db.clone(),
+            discovery_tx: Arc::new(tx),
+            kea: Some(Arc::new(kea)),
+            printers: Some(runtime.clone()),
+        };
+        let first = request("70:68:71:9b:56:e0", "kobra-s1");
+        let second = request("70:68:71:9b:56:e2", "second");
+        let (a, b, retry) = tokio::join!(
+            service.register_device(tonic::Request::new(first.clone())),
+            service.register_device(tonic::Request::new(second)),
+            service.register_device(tonic::Request::new(first)),
+        );
+        let a = a.unwrap().into_inner();
+        let b = b.unwrap().into_inner();
+        assert_eq!(retry.unwrap().into_inner(), a);
+        assert_ne!(a.managed_ip, b.managed_ip);
+        assert_eq!(db.list_all().unwrap().len(), 2);
+        let downgrade = synaptex_router_proto::RegisterDeviceRequest {
+            mac: "70:68:71:9b:56:e0".into(),
+            kind: "other".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            service
+                .register_device(tonic::Request::new(downgrade))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        // Hook reconnect restores all printer policy before any reservation is pushed.
+        fake.0.lock().unwrap().rules.clear();
+        assert!(!runtime.firewall_current().await);
+        {
+            let _guard = db.mutations.lock().await;
+            runtime
+                .reconcile(&db, service.kea.as_deref())
+                .await
+                .unwrap();
+        }
+        assert!(runtime.firewall_current().await);
+        assert_eq!(db.printer_settings().unwrap().len(), 2);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_registration_recovers_from_disk_after_policy_failure() {
+        let directory = TestDir::new();
+        let fake = FakeNft::default();
+        let hosts = directory.0.join("printers.hosts");
+        let pending;
+        {
+            let sled = sled::open(directory.0.join("db")).unwrap();
+            let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+            let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+                .await
+                .unwrap();
+            fake.0.lock().unwrap().fail = true;
+            let kea = crate::dhcp::KeaClient::new(Default::default(), 10408);
+            assert!(runtime
+                .register(&db, &kea, &request("70:68:71:9b:56:e0", "kobra-s1"))
+                .await
+                .is_err());
+            pending = db.list_all().unwrap()[0].clone();
+        }
+        fake.0.lock().unwrap().fail = false;
+        let sled = sled::open(directory.0.join("db")).unwrap();
+        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+            .await
+            .unwrap();
+        let (kea, worker) = hook(fake, hosts, false).await;
+        runtime.reconcile(&db, Some(&kea)).await.unwrap();
+        assert_eq!(db.list_all().unwrap(), vec![pending]);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_address_and_exhausted_pool_keep_existing_allocations() {
+        let directory = TestDir::new();
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        let db = RouterDb::open(&sled, [10, 40, 8], 21, 23).unwrap();
+        let fake = FakeNft::default();
+        let hosts = directory.0.join("printers.hosts");
+        let runtime = Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+            .await
+            .unwrap();
+        let (kea, worker) = hook(fake.clone(), hosts, false).await;
+        let mut pinned = request("70:68:71:9b:56:e0", "pinned");
+        pinned.managed_ip = "10.40.8.23".into();
+        let original = runtime.register(&db, &kea, &pinned).await.unwrap();
+        assert_eq!(original.managed_ip.as_deref(), Some("10.40.8.23"));
+        let second = runtime
+            .register(&db, &kea, &request("70:68:71:9b:56:e2", "second"))
+            .await
+            .unwrap();
+        assert_eq!(second.managed_ip.as_deref(), Some("10.40.8.22"));
+        let publications = fake
+            .0
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.starts_with("dhcp"))
+            .count();
+        let error = runtime
+            .register(&db, &kea, &request("70:68:71:9b:56:e4", "overflow"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exhausted"));
+        assert_eq!(db.get_by_mac(&original.mac).unwrap().unwrap(), original);
+        assert_eq!(db.get_by_mac(&second.mac).unwrap().unwrap(), second);
+        assert_eq!(
+            fake.0
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e.starts_with("dhcp"))
+                .count(),
+            publications
+        );
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_import_survives_removal_but_conflicting_declarations_fail() {
+        let directory = TestDir::new();
+        let sled = sled::Config::new().temporary(true).open().unwrap();
+        let db = RouterDb::open(&sled, [10, 40, 8], 21, 24).unwrap();
+        let fake = FakeNft::default();
+        let hosts = directory.0.join("printers.hosts");
+        let runtime = Runtime::initialize(config(), &hosts, &db, Box::new(fake.clone()))
+            .await
+            .unwrap();
+        let first = db.list_all().unwrap();
+        let disconnected = crate::dhcp::KeaClient::new(Default::default(), 10408);
+        assert!(runtime
+            .register(
+                &db,
+                &disconnected,
+                &request("70:68:71:9b:56:e0", "kobra-s1")
+            )
+            .await
+            .is_err());
+        drop(runtime);
+        Runtime::initialize(context(), &hosts, &db, Box::new(fake.clone()))
+            .await
+            .unwrap();
+        assert_eq!(db.list_all().unwrap(), first);
+        let mut conflicting = config();
+        conflicting.printers[0].capabilities.ssh = true;
+        assert!(
+            Runtime::initialize(conflicting, &hosts, &db, Box::new(fake))
+                .await
+                .is_err()
+        );
+        assert_eq!(db.list_all().unwrap(), first);
+    }
 
     fn config() -> Config {
         serde_json::from_str(r#"{

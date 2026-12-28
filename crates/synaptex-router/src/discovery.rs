@@ -391,12 +391,18 @@ async fn listen_loop(
 
         let ip  = parsed.payload_ip.unwrap_or(src_ip);
         let mac = resolve_mac(ip).await;
+        let _mutation = db.mutations.lock().await;
+        // A Tuya announcement must never overwrite or publish a managed printer identity.
+        if db.has_printer(&mac).unwrap_or(true) {
+            continue;
+        }
 
         // Find an existing RouterDevice by native Tuya ID so we preserve the
         // stable UUID across IP/MAC changes.  Construct a new record only when
         // this tuya_id has never been seen before.
         let device = match db.get_by_native_id(&parsed.tuya_id) {
             Ok(Some(mut existing)) => {
+                if matches!(existing.kind, DeviceKind::Printer3d { .. }) { continue; }
                 existing.mac = mac.clone();
                 existing.ip  = ip.to_string();
                 if let DeviceKind::Tuya { ref mut version, .. } = existing.kind {

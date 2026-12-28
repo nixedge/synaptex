@@ -136,7 +136,9 @@
             type = lib.types.nullOr lib.types.path;
             default = null;
             description = ''
-              Validated managed-printer JSON configuration. Enables atomic printer
+              Validated shared managed-printer network JSON configuration. An empty
+              printers list enables stateful CLI registration; legacy entries are
+              imported into persistent state. Enables atomic printer
               nftables policy and IPv6 MAC isolation (Linux 5.16+). See
               docs/managed-printers.md before deployment. The existing resolver
               must consume /run/synaptex-router/printers.hosts, and AP/switch

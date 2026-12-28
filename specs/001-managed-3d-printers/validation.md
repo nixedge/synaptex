@@ -1,5 +1,22 @@
 # Implementation validation
 
+## Stateful CLI extension — 2026-12-28
+
+Implemented locally; no push or live deployment performed. No real DHCP reservation or managed address was created by this work.
+
+Passed:
+
+- `nix develop --command cargo test -p synaptex-router -p synaptex-core -p synaptex-cli`: 19 tests (16 router, 1 core, 2 CLI). New coverage includes actual CLI parsing, REST payload validation/forwarding, persistent Rinkhals profile, idempotent registration, a second printer retaining the first printer's policy, concurrent RPC registrations, generic-to-printer promotion, downgrade protection, explicit IP conflicts and pool exhaustion, disk reopen after successful/pending registration, legacy declaration import/conflicts, and injected firewall/DNS-export/DHCP failures. Tests use a fake policy executor and the real Kea Unix command-channel client; they assert policy and hosts export precede reservation publication.
+- `nix develop --command cargo check -p synaptex-router -p synaptex-core -p synaptex-cli`.
+- NixOS module evaluation with `examples/printer-network.json`, Kea socket/subnet/relay and nftables enabled: service command includes the printer configuration path; capability set contains NET_RAW/NET_ADMIN and address families include AF_NETLINK.
+- `git diff --check`. The printer module was formatted with Nix-provided rustfmt; no whole-workspace formatting/clippy result is claimed.
+
+The existing unused `RouterDb::release_ip` warning remains. The C++ Kea hook is unchanged by this extension; the original hook build result below was not rerun. FR-013–FR-017 are covered by the additive typed registration payload, JSON desired-settings tree, serialized reconciliation and lifecycle tests. Shared network configuration can contain no printer entries; each CLI registration persists its own settings. Legacy entries are imported and cannot overwrite conflicting state. Omitting optional flags during a repeated registration disables those capabilities, so updates specify the complete desired permissions.
+
+No kernel nftables or packet-level integration test, live router/printer access, deployed DHCP renewal, resolver application, firewall lifecycle guard, AP isolation or actual print was tested. The live acceptance matrix/T014 remains pending. In particular an already-live generic reservation remains live if promotion fails before installing isolation; it is not a newly published reservation. Keep the documented deployment guard/disconnection procedure while introducing printer protection. No successful status is returned for failed registration.
+
+## Original implementation — historical verification
+
 Date: 2026-10-27. Worktree: `001-managed-3d-printers`. No push or live deployment performed.
 
 ## Passed

@@ -57,6 +57,7 @@ message ManagedDevice {
     string connectivity = 13;
     string isolation_scope = 14;
     string network_policy = 15;
+    string profile = 16;
 }
 
 message ManagedDeviceList { repeated ManagedDevice devices = 1; }
@@ -103,10 +104,21 @@ message DhcpReservationList {
 message RegisterDeviceRequest {
     string mac        = 1;   // "AA:BB:CC:DD:EE:FF" — required
     string ip         = 2;   // currently observed IP (optional; empty = unknown)
-    string kind       = 3;   // Existing kinds, or "3d-printer" for a declaratively configured printer.
+    string kind       = 3;   // Existing kinds, or "3d-printer" with explicit printer settings.
     string bond_id    = 4;   // Bond hub serial number (bondid from /v2/sys/version)
     string bond_token = 5;   // Bond local API token (BOND-Token header value)
     string managed_ip = 6;   // pin to a specific managed IP (optional; empty = auto-allocate)
+    PrinterRegistration printer = 7;
+}
+
+message PrinterRegistration {
+    string name = 1;
+    string profile = 2; // currently "rinkhals"
+    string firmware = 3; // installed version, if known; not inferred from profile
+    repeated string printing_clients = 4;
+    repeated string administration_clients = 5;
+    bool camera = 6;
+    bool ssh = 7;
 }
 
 message RegisterDeviceResponse {

@@ -212,6 +212,8 @@ pub enum DeviceCmd {
         /// Pin to a specific managed IP instead of auto-allocating (optional).
         #[arg(long, value_name = "IP", default_value = "")]
         managed_ip: String,
+        #[command(flatten)]
+        printer: PrinterOptions,
     },
 
     /// Manage device groups.
@@ -263,8 +265,8 @@ pub async fn run(cmd: DeviceCmd, http_url: &str, api_key: Option<&str>) -> Resul
             set_profile(mac, profile, protocol_version, http_url, api_key).await,
         DeviceCmd::Probe { config, set_dps } =>
             probe(config, set_dps, http_url, api_key).await,
-        DeviceCmd::Register { mac, name, kind, ip, managed_ip } =>
-            register_managed(mac, name, kind, ip, managed_ip, http_url, api_key).await,
+        DeviceCmd::Register { mac, name, kind, ip, managed_ip, printer } =>
+            register_managed(mac, name, kind, ip, managed_ip, printer, http_url, api_key).await,
         DeviceCmd::Import =>
             import(http_url, api_key).await,
         DeviceCmd::AssignMac { mac, physical_mac } =>
@@ -844,16 +846,100 @@ async fn import(http_url: &str, api_key: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default, clap::Args)]
+pub struct PrinterOptions {
+    /// Printer service profile (currently rinkhals); requires --kind 3d-printer.
+    #[arg(long, value_parser = ["rinkhals"])]
+    profile: Option<String>,
+    /// Installed printer/Rinkhals version, if known.
+    #[arg(long)]
+    firmware: Option<String>,
+    /// IPv4 CIDR permitted to use printing services; repeat for additional sources.
+    #[arg(long = "printing-client")]
+    printing_clients: Vec<String>,
+    /// IPv4 CIDR permitted to use administration services; repeat as needed.
+    #[arg(long = "administration-client")]
+    administration_clients: Vec<String>,
+    /// Allow printing clients to use the Rinkhals camera on TCP 8080.
+    #[arg(long)]
+    camera: bool,
+    /// Allow administration clients to use printer SSH on TCP 22.
+    #[arg(long)]
+    ssh: bool,
+}
+
+impl PrinterOptions {
+    fn payload(&self, kind: &str) -> Result<Option<serde_json::Value>> {
+        let supplied = self.profile.is_some() || self.firmware.is_some() || !self.printing_clients.is_empty()
+            || !self.administration_clients.is_empty() || self.camera || self.ssh;
+        if kind != "3d-printer" {
+            anyhow::ensure!(!supplied, "printer options require --kind 3d-printer");
+            return Ok(None);
+        }
+        anyhow::ensure!(self.profile.as_deref() == Some("rinkhals"), "3d-printer requires --profile rinkhals");
+        anyhow::ensure!(!self.printing_clients.is_empty(), "specify at least one --printing-client CIDR");
+        anyhow::ensure!(!self.ssh || !self.administration_clients.is_empty(), "--ssh requires --administration-client");
+        Ok(Some(serde_json::json!({
+            "profile": self.profile, "firmware": self.firmware.as_deref().unwrap_or(""),
+            "printing_clients": self.printing_clients, "administration_clients": self.administration_clients,
+            "camera": self.camera, "ssh": self.ssh,
+        })))
+    }
+}
+
+#[cfg(test)]
+mod printer_registration_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn real_cli_parses_profile_and_keeps_generic_registration_compatible() {
+        let cli = crate::Cli::try_parse_from([
+            "synaptex-cli", "device", "register", "--mac", "70:68:71:9b:56:e0",
+            "--name", "kobra-s1", "--kind", "3d-printer", "--profile", "rinkhals",
+            "--printing-client", "10.40.33.0/24", "--printing-client", "10.40.1.5/32",
+        ]).unwrap();
+        let crate::Commands::Device(DeviceCmd::Register { kind, managed_ip, printer, .. }) = cli.command else { panic!("wrong command") };
+        assert!(managed_ip.is_empty(), "printer must auto-allocate by default");
+        let payload = printer.payload(&kind).unwrap().unwrap();
+        assert_eq!(payload["printing_clients"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["camera"], false);
+        assert_eq!(payload["ssh"], false);
+        let cli = crate::Cli::try_parse_from([
+            "synaptex-cli", "device", "register", "--mac", "70:68:71:9b:56:e2",
+            "--name", "Alexa", "--kind", "alexa",
+        ]).unwrap();
+        let crate::Commands::Device(DeviceCmd::Register { kind, printer, .. }) = cli.command else { panic!("wrong command") };
+        assert!(printer.payload(&kind).unwrap().is_none());
+    }
+
+    #[test]
+    fn unsafe_or_ambiguous_profile_options_fail_before_request() {
+        assert!(PrinterOptions::default().payload("3d-printer").is_err());
+        let mut options = PrinterOptions { profile: Some("rinkhals".into()), ..Default::default() };
+        assert!(options.payload("3d-printer").is_err());
+        options.printing_clients.push("10.40.33.0/24".into());
+        assert!(options.payload("other").is_err());
+        options.ssh = true;
+        assert!(options.payload("3d-printer").is_err());
+        options.administration_clients.push("10.40.33.10/32".into());
+        assert_eq!(options.payload("3d-printer").unwrap().unwrap()["ssh"], true);
+    }
+}
+
 async fn register_managed(
     mac:        String,
     name:       String,
     kind:       String,
     ip:         String,
     managed_ip: String,
+    printer:    PrinterOptions,
     http_url:   &str,
     api_key:    Option<&str>,
 ) -> Result<()> {
-    let body = serde_json::json!({ "mac": mac, "name": name, "kind": kind, "ip": ip, "managed_ip": managed_ip });
+    let printer = printer.payload(&kind)?;
+    let mut body = serde_json::json!({ "mac": mac, "name": name, "kind": kind, "ip": ip, "managed_ip": managed_ip });
+    if let Some(printer) = printer { body["printer"] = printer; }
     let client = reqwest::Client::new();
     let mut req = client.post(format!("{http_url}/api/v1/devices/managed")).json(&body);
     if let Some(key) = api_key {

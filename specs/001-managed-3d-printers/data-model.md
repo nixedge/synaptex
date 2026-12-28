@@ -1,5 +1,11 @@
 # Data model and contracts
 
+## Stateful extension (2026-12-28; supersedes configuration-only registration below)
+
+`printer_settings` is an additive sled tree keyed by lowercase MAC, storing JSON printer settings and optional requested managed IP. Its values own the profile (`rinkhals` for CLI registrations; legacy declarations preserve their capabilities), name, firmware, capabilities and printing/admin CIDRs. Existing RouterDevice/Printer3d postcard layouts remain unchanged. Desired settings and the stable device record are durable before any address is published to Kea. A failed application is pending state, recovered by startup, reconnect or repeated registration.
+
+RegisterDeviceRequest adds an optional typed printer settings message. Old requests remain valid. The existing device name is forwarded as printer name; optional profile and source/capability fields accompany it. Explicit printer requests require shared verified network context; unconfigured or generic requests cannot remove an existing printer policy. Inventory adds profile independently of firmware. Deployment JSON supplies shared context and may have an empty printers list; legacy entries are imported into state with conflict checks.
+
 `DeviceKind::Printer3d { name, firmware, capabilities }` is appended after Other, preserving old postcard discriminants. Capabilities are independent booleans, default false. RouterDevice retains its original wire/storage shape. UUID is stable by MAC; managed_ip is authoritative; ip is observed/informational.
 
 Printer configuration JSON contains IoT interface, router IPv4, existing local domain, excluded managed IPv4 addresses (all external static reservations and dynamic-pool addresses), and printer entries. Printing/admin IPv4 CIDR lists remain distinct. Optional native Anycubic candidate capability is explicitly gated on deployment verification. Invalid or duplicate identity, names, network membership, or unsafe syntax is rejected before application.

@@ -149,7 +149,7 @@ async fn main() -> Result<()> {
             "managed printers require a Kea socket and subnet ID");
         Some(Arc::new(printer::Runtime::start(path, &args.printer_dns_hosts, &router_db).await?))
     } else {
-        anyhow::ensure!(!router_db.list_all()?.iter().any(|d| matches!(d.kind, db::DeviceKind::Printer3d { .. })),
+        anyhow::ensure!(router_db.printer_settings()?.is_empty() && !router_db.list_all()?.iter().any(|d| matches!(d.kind, db::DeviceKind::Printer3d { .. })),
             "persisted printers require --printer-config; decommission explicitly before disabling isolation");
         None
     };
@@ -186,9 +186,16 @@ async fn main() -> Result<()> {
             // every device because the hook needs a few seconds to dial in.
             let client_sync = client.clone();
             let db_sync     = router_db.clone();
+            let printers_sync = printers.clone();
             tokio::spawn(async move {
                 loop {
                     cmd_connected.notified().await;
+                    let _mutation = db_sync.mutations.lock().await;
+                    if let Some(printers) = &printers_sync {
+                        if let Err(e) = printers.reconcile(&db_sync, Some(&client_sync)).await {
+                            warn!("printer reconciliation pending: {e:#}");
+                        }
+                    }
                     if let Err(e) = client_sync.sync_from_db(&db_sync).await {
                         warn!("dhcp: reservation sync failed: {e}");
                     }

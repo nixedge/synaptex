@@ -11,7 +11,7 @@
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
-use crate::db::{DeviceKind, RouterDb};
+use crate::db::RouterDb;
 use crate::kea::{CmdConn, CmdState};
 
 use tokio::io::AsyncBufReadExt as _;
@@ -29,7 +29,7 @@ impl KeaClient {
         Self { cmd, subnet_id }
     }
 
-    /// Add or refresh a host reservation (MAC → IP).  No-op if cmd channel not yet connected.
+    /// Add or refresh a host reservation (MAC → IP). Errors if the hook is disconnected.
     pub async fn reservation_add(&self, hw_address: &str, ip: &str) -> Result<()> {
         self.reservation_add_named(hw_address, ip, "").await
     }
@@ -78,16 +78,14 @@ impl KeaClient {
         let total   = devices.len();
         let mut pushed = 0usize;
         for d in &devices {
+            // Printer publication belongs to Runtime::reconcile after successful enforcement.
+            if db.has_printer(&d.mac)? { continue; }
             let kea_ip = match d.managed_ip.as_deref() {
                 Some(ip) => ip.to_string(),
                 None     => continue,
             };
             if d.mac.is_empty() { continue; }
-            let hostname = match &d.kind {
-                DeviceKind::Printer3d { name, .. } => name.as_str(),
-                _ => "",
-            };
-            match self.reservation_add_named(&d.mac, &kea_ip, hostname).await {
+            match self.reservation_add_named(&d.mac, &kea_ip, "").await {
                 Ok(())  => pushed += 1,
                 Err(e)  => warn!(mac = %d.mac, ip = kea_ip, "dhcp: sync failed: {e:#}"),
             }

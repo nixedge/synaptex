@@ -88,16 +88,20 @@ pub struct RouterDevice {
 
 /// Persistent store for router-managed devices.
 ///
-/// Four sled trees:
+/// Persistent sled trees:
 /// - `devices`       — device_id (UUID) → postcard RouterDevice  (primary)
 /// - `mac_to_id`     — lowercase MAC → device_id                 (O(1) Kea hook lookup)
 /// - `native_to_id`  — protocol-native ID → device_id            (discovery dedup)
 /// - `allocated_ips` — host octet (u8) → device_id               (IP allocator state)
+/// - `printer_settings` — lowercase MAC → JSON printer settings (desired policy)
 pub struct RouterDb {
     devices:           sled::Tree,
     mac_to_id:         sled::Tree,
     native_to_id:      sled::Tree,
     allocated_ips:     sled::Tree,
+    printer_settings:  sled::Tree,
+    /// Serializes inventory/allocator mutations and their DHCP publication.
+    pub mutations: tokio::sync::Mutex<()>,
     managed_subnet:    [u8; 3],
     managed_host_start: u8,
     managed_host_end:   u8,
@@ -119,6 +123,8 @@ impl RouterDb {
             mac_to_id:          db.open_tree("mac_to_id")?,
             native_to_id:       db.open_tree("native_to_id")?,
             allocated_ips:      db.open_tree("allocated_ips")?,
+            printer_settings:   db.open_tree("printer_settings")?,
+            mutations:          tokio::sync::Mutex::new(()),
             managed_subnet,
             managed_host_start,
             managed_host_end,
@@ -183,6 +189,31 @@ impl RouterDb {
 
     // ── IP allocator ──────────────────────────────────────────────────────────
 
+    pub fn printer_settings(&self) -> Result<Vec<crate::printer::StoredPrinter>> {
+        self.printer_settings.iter().map(|entry| {
+            let (_, value) = entry?;
+            Ok(serde_json::from_slice(&value)?)
+        }).collect()
+    }
+
+    pub fn save_printer(&self, settings: &crate::printer::StoredPrinter) -> Result<()> {
+        self.printer_settings.insert(settings.printer.mac.to_ascii_lowercase(), serde_json::to_vec(settings)?)?;
+        self.printer_settings.flush()?;
+        Ok(())
+    }
+
+    pub fn has_printer(&self, mac: &str) -> Result<bool> {
+        Ok(self.printer_settings.contains_key(mac.to_ascii_lowercase())?
+            || self.get_by_mac(mac)?.is_some_and(|d| matches!(d.kind, DeviceKind::Printer3d { .. })))
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        self.devices.flush()?;
+        self.mac_to_id.flush()?;
+        self.allocated_ips.flush()?;
+        Ok(())
+    }
+
     /// Allocate the next free managed IP for `device_id`.
     ///
     /// Scans host octets `managed_host_start`–`managed_host_end` sequentially
@@ -210,12 +241,8 @@ impl RouterDb {
         anyhow::bail!("managed IP range {a}.{b}.{c}.{s}–{a}.{b}.{c}.{e} exhausted")
     }
 
-    /// Pin a device to a specific managed IP.
-    ///
-    /// The IP must be within the managed range.  Returns an error if the host
-    /// octet is already claimed by a *different* device; re-claiming the same
-    /// device_id is a no-op and succeeds.
-    pub fn reserve_ip(&self, ip: &str, device_id: &str) -> Result<Ipv4Addr> {
+    /// Validate range and ownership without claiming an address.
+    pub fn check_available_ip(&self, ip: &str, device_id: Option<&str>) -> Result<Ipv4Addr> {
         let addr: Ipv4Addr = ip.parse()
             .map_err(|_| anyhow::anyhow!("invalid IP address: {ip}"))?;
         let [a, b, c, host] = addr.octets();
@@ -229,7 +256,16 @@ impl RouterDb {
             a, b, c, self.managed_host_start,
             a, b, c, self.managed_host_end,
         );
-        let key = [host];
+        if let Some(owner) = self.allocated_ips.get([host])? {
+            anyhow::ensure!(Some(owner.as_ref()) == device_id.map(str::as_bytes), "IP {ip} is already allocated");
+        }
+        Ok(addr)
+    }
+
+    /// Claim an address in the managed range; re-claiming by the same owner is idempotent.
+    pub fn reserve_ip(&self, ip: &str, device_id: &str) -> Result<Ipv4Addr> {
+        let addr = self.check_available_ip(ip, Some(device_id))?;
+        let key = [addr.octets()[3]];
         match self.allocated_ips.compare_and_swap(key, None as Option<&[u8]>, Some(device_id.as_bytes()))? {
             Err(conflict) if conflict.current.as_deref() != Some(device_id.as_bytes()) => {
                 let owner = conflict.current.as_deref().and_then(|v| std::str::from_utf8(v).ok()).unwrap_or("?");

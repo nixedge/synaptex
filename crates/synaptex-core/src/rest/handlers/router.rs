@@ -18,6 +18,7 @@ pub async fn list_router_devices(
                 "ip": d.observed_ip, "managed_ip": d.managed_ip,
                 "firmware": d.firmware, "capabilities": d.capabilities,
                 "reservation_state": d.reservation_state, "firewall_state": d.firewall_state,
+                "profile": d.profile,
                 "dns_name": d.dns_name, "dns_state": d.dns_state,
                 "connectivity": d.connectivity, "isolation_scope": d.isolation_scope,
                 "network_policy": d.network_policy,

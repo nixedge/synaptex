@@ -45,7 +45,9 @@ type BoxStream<T> = Pin<Box<dyn futures_core::Stream<Item = Result<T, Status>> +
 #[tonic::async_trait]
 impl RouterService for RouterServiceImpl {
     async fn list_managed_devices(&self, _req: Request<Empty>) -> Result<Response<ManagedDeviceList>, Status> {
+        let _mutation = self.db.mutations.lock().await;
         let devices = self.db.list_all().map_err(|e| Status::internal(e.to_string()))?;
+        let printer_settings = self.db.printer_settings().map_err(|e| Status::internal(e.to_string()))?;
         let firewall_current = match &self.printers {
             Some(runtime) => runtime.firewall_current().await,
             None => false,
@@ -70,8 +72,9 @@ impl RouterService for RouterServiceImpl {
                 item.firewall_state = if firewall_current { "installed (other router chains may deny allowed flows)" } else { "missing or changed: isolation not confirmed" }.into();
                 if let Some(runtime) = &self.printers {
                     item.dns_name = runtime.fqdn(name);
-                    item.dns_state = if runtime.dns_export_current() { "hosts exported; resolver application unconfirmed" } else { "hosts export missing or changed" }.into();
+                    item.dns_state = if runtime.dns_export_current().await { "hosts exported; resolver application unconfirmed" } else { "hosts export missing or changed" }.into();
                 }
+                item.profile = printer_settings.iter().find(|s| s.printer.mac.eq_ignore_ascii_case(&d.mac)).map(|s| s.printer.profile.clone()).unwrap_or_default();
                 if let Some(kea) = &self.kea {
                     if kea.reservation_matches(&d.mac, &item.managed_ip, name).await {
                         item.reservation_state = "confirmed in Kea hook".into();
@@ -145,15 +148,14 @@ impl RouterService for RouterServiceImpl {
         req: Request<DhcpReservation>,
     ) -> Result<Response<Ack>, Status> {
         let r = req.get_ref();
+        let _mutation = self.db.mutations.lock().await;
         if self.db.list_all().map_err(|e| Status::internal(e.to_string()))?.iter().any(|d| {
             matches!(d.kind, DeviceKind::Printer3d { .. }) && d.managed_ip.as_deref() == Some(r.ip.as_str())
         }) {
             return Err(Status::failed_precondition("address belongs to a managed printer"));
         }
-        if let Some(d) = self.db.get_by_mac(&r.mac).map_err(|e| Status::internal(e.to_string()))? {
-            if matches!(d.kind, DeviceKind::Printer3d { .. }) {
-                return Err(Status::failed_precondition("printer reservations are managed by printer configuration"));
-            }
+        if self.db.has_printer(&r.mac).map_err(|e| Status::internal(e.to_string()))? {
+            return Err(Status::failed_precondition("printer reservations are managed by printer registration"));
         }
         let Some(ref kea) = self.kea else {
             return Ok(Response::new(Ack {
@@ -171,10 +173,9 @@ impl RouterService for RouterServiceImpl {
         &self,
         req: Request<MacAddress>,
     ) -> Result<Response<Ack>, Status> {
-        if let Some(d) = self.db.get_by_mac(&req.get_ref().mac).map_err(|e| Status::internal(e.to_string()))? {
-            if matches!(d.kind, DeviceKind::Printer3d { .. }) {
-                return Err(Status::failed_precondition("decommission the managed printer explicitly before removing its reservation"));
-            }
+        let _mutation = self.db.mutations.lock().await;
+        if self.db.has_printer(&req.get_ref().mac).map_err(|e| Status::internal(e.to_string()))? {
+            return Err(Status::failed_precondition("decommission the managed printer explicitly before removing its reservation"));
         }
         let Some(ref kea) = self.kea else {
             return Ok(Response::new(Ack {
@@ -217,22 +218,23 @@ impl RouterService for RouterServiceImpl {
         req: Request<RegisterDeviceRequest>,
     ) -> Result<Response<RegisterDeviceResponse>, Status> {
         let r = req.get_ref();
+        let _mutation = self.db.mutations.lock().await;
 
         if r.mac.is_empty() {
             return Err(Status::invalid_argument("mac is required"));
         }
-        let existing = self.db.get_by_mac(&r.mac).map_err(|e| Status::internal(e.to_string()))?;
-        if r.kind == "3d-printer" || existing.as_ref().is_some_and(|d| matches!(d.kind, DeviceKind::Printer3d { .. })) {
-            let d = existing.filter(|d| matches!(d.kind, DeviceKind::Printer3d { .. }))
-                .ok_or_else(|| Status::failed_precondition("configure the printer and its isolation before registration"))?;
-            if r.kind != "3d-printer" || (!r.managed_ip.is_empty() && d.managed_ip.as_deref() != Some(r.managed_ip.as_str())) {
-                return Err(Status::failed_precondition("change managed printer identity or reservation through printer configuration"));
+        if r.kind == "3d-printer" || self.db.has_printer(&r.mac).map_err(|e| Status::internal(e.to_string()))? {
+            if r.kind != "3d-printer" {
+                return Err(Status::failed_precondition("managed printers cannot be downgraded through generic registration"));
             }
             let runtime = self.printers.as_ref().ok_or_else(|| Status::failed_precondition("printer policy not configured"))?;
-            if !runtime.firewall_current().await {
-                return Err(Status::failed_precondition("printer isolation missing or changed"));
-            }
+            let kea = self.kea.as_ref().ok_or_else(|| Status::failed_precondition("printer reservations require Kea"))?;
+            let d = runtime.register(&self.db, kea, r).await
+                .map_err(|e| Status::failed_precondition(format!("printer registration incomplete: {e:#}")))?;
             return Ok(Response::new(RegisterDeviceResponse { device_id: d.device_id, managed_ip: d.managed_ip.unwrap_or_default() }));
+        }
+        if r.printer.is_some() {
+            return Err(Status::invalid_argument("printer settings require kind 3d-printer"));
         }
         if !matches!(r.kind.as_str(), "bond" | "matter" | "mysa" | "sense" | "roku" | "wled" | "alexa" | "dvr" | "other") {
             return Err(Status::invalid_argument("kind must be bond, matter, mysa, sense, roku, wled, alexa, dvr, or other"));

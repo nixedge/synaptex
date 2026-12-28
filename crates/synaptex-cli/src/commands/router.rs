@@ -43,6 +43,7 @@ async fn devices(url: &str, key: Option<&str>) -> Result<()> {
         );
         if d["kind"] == "3d-printer" {
             println!("  {} (3d-printer), {}", d["name"].as_str().unwrap_or("-"), d["firmware"].as_str().unwrap_or("-"));
+            println!("  Profile: {}", d["profile"].as_str().unwrap_or("legacy"));
             for (label, field) in [("Policy", "network_policy"), ("Reservation", "reservation_state"), ("Firewall", "firewall_state"),
                 ("DNS name", "dns_name"), ("DNS", "dns_state"), ("Connectivity", "connectivity"), ("Isolation", "isolation_scope")] {
                 println!("  {label}: {}", d[field].as_str().unwrap_or("unknown"));

@@ -358,6 +358,68 @@ pub struct RegisterManagedBody {
     /// Pin to a specific managed IP instead of auto-allocating (optional).
     #[serde(default)]
     pub managed_ip: String,
+    #[serde(default)]
+    pub printer: Option<PrinterRegistrationBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrinterRegistrationBody {
+    pub profile: String,
+    #[serde(default)]
+    pub firmware: String,
+    #[serde(default)]
+    pub printing_clients: Vec<String>,
+    #[serde(default)]
+    pub administration_clients: Vec<String>,
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
+    pub ssh: bool,
+}
+
+impl RegisterManagedBody {
+    fn printer_request(&self) -> Result<Option<synaptex_router_proto::PrinterRegistration>, String> {
+        match (&self.printer, self.kind.as_str()) {
+            (None, "3d-printer") => Err("3d-printer requires explicit printer settings".into()),
+            (Some(_), kind) if kind != "3d-printer" => Err("printer settings require kind 3d-printer".into()),
+            (Some(p), _) => {
+                if p.profile != "rinkhals" || p.printing_clients.is_empty() || (p.ssh && p.administration_clients.is_empty()) {
+                    return Err("rinkhals requires printing clients; SSH also requires administration clients".into());
+                }
+                Ok(Some(synaptex_router_proto::PrinterRegistration {
+                    name: self.name.clone(), profile: p.profile.clone(), firmware: p.firmware.clone(),
+                    printing_clients: p.printing_clients.clone(), administration_clients: p.administration_clients.clone(),
+                    camera: p.camera, ssh: p.ssh,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod printer_registration_tests {
+    use super::*;
+
+    #[test]
+    fn rest_payload_forwards_printer_settings_and_preserves_legacy_callers() {
+        let mut body: serde_json::Value = serde_json::json!({
+            "mac": "70:68:71:9b:56:e0", "name": "kobra-s1", "kind": "3d-printer",
+            "printer": { "profile": "rinkhals", "printing_clients": ["10.40.33.0/24"] }
+        });
+        let parsed: RegisterManagedBody = serde_json::from_value(body.clone()).unwrap();
+        let request = parsed.printer_request().unwrap().unwrap();
+        assert_eq!(request.name, "kobra-s1");
+        assert_eq!(request.profile, "rinkhals");
+        assert!(!request.camera && !request.ssh);
+        body["printer"]["ssh"] = true.into();
+        assert!(serde_json::from_value::<RegisterManagedBody>(body.clone()).unwrap().printer_request().is_err());
+        body["kind"] = "other".into();
+        assert!(serde_json::from_value::<RegisterManagedBody>(body.clone()).unwrap().printer_request().is_err());
+        body.as_object_mut().unwrap().remove("printer");
+        assert!(serde_json::from_value::<RegisterManagedBody>(body).unwrap().printer_request().unwrap().is_none());
+    }
 }
 
 #[derive(Serialize)]
@@ -373,6 +435,7 @@ pub async fn register_managed_device(
     State(state): State<AppState>,
     Json(body):   Json<RegisterManagedBody>,
 ) -> ApiResult<(StatusCode, Json<RegisterManagedResponse>)> {
+    let printer = body.printer_request().map_err(ApiError::bad_request)?;
     let id = DeviceId::from_mac_str(&body.mac)
         .map_err(|e| ApiError::bad_request(e))?;
 
@@ -390,6 +453,7 @@ pub async fn register_managed_device(
         bond_id:    String::new(),
         bond_token: String::new(),
         managed_ip: body.managed_ip.clone(),
+        printer,
     }).await.map_err(|e| ApiError::internal(format!("register_device RPC failed: {e}")))?;
 
     // Write DeviceInfo to the registry tree — no PluginConfig, so no plugin is
@@ -487,6 +551,7 @@ pub async fn assign_mac(
             mac:        body.physical_mac.clone(),
             ip:         String::new(),
             kind:       "mysa".to_string(),
+            printer:    None,
             bond_id:    String::new(),
             bond_token: String::new(),
             managed_ip: String::new(),

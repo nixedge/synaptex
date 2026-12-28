@@ -1,8 +1,27 @@
 # Managed 3D printers
 
-The router accepts a declarative printer configuration through `--printer-config` / `SYNAPTEX_ROUTER_PRINTER_CONFIG`. On NixOS set `services.synaptex-router.printerConfig` to the JSON file. Use [the Kobra S1 example](../examples/kobra-s1.json) as the starting point; its placeholder interface/domain and unverified-allocation flag deliberately prevent deployment without network inspection.
+The router accepts shared printer network configuration through `--printer-config` / `SYNAPTEX_ROUTER_PRINTER_CONFIG`. On NixOS set `services.synaptex-router.printerConfig` to the JSON file. Start with [the network context example](../examples/printer-network.json), leaving `printers` empty for CLI registration. Its placeholder interface/domain and unverified-allocation flag deliberately prevent deployment without network inspection.
 
 This feature was implemented in the Synaptex checkout. Deployment lives separately in `/home/sam/home/network`; use [the deployment prompt](../specs/001-managed-3d-printers/deployment-prompt.md). No live router settings or printer firmware were changed here.
+
+## Register through the CLI
+
+Deploy updated router/hook, core and CLI support once, and configure the shared network context, DNS integration and persistent boot/reload protection first. Then register the printer using the existing stateful device workflow:
+
+```bash
+synaptex-cli device register \
+  --mac 70:68:71:9b:56:e0 \
+  --name kobra-s1 \
+  --kind 3d-printer \
+  --profile rinkhals \
+  --printing-client 10.40.33.0/24
+```
+
+Leave `--managed-ip` unset to allocate an unused managed address. Identity, profile, permissions and allocation persist in the router database. Repeating registration retains the identity/address. A generic record for this MAC is promoted without reallocating it. New reservations are published only after the complete printer policy and hosts export succeed. Registration errors remain errors; retry the same command, or restore the dependency and restart/reconnect, to recover the saved desired state. A failed change does not erase the previous atomic firewall rules.
+
+The `rinkhals` profile enables web/Moonraker TCP 80/7125; it does not install printer apps. Use repeated `--printing-client` CIDRs for printing permissions. Optional `--camera` enables TCP 8080 for printing clients. Optional `--ssh` requires at least one `--administration-client` CIDR and enables TCP 22 only for those sources. Repeat registration with the complete desired permissions to update them: omitted camera/SSH flags disable those options. `--firmware` optionally records the installed version; the profile never guesses it. Native Anycubic, discovery, compatibility API TCP 71 and alternate frontends 4408/4409 are not enabled by this profile.
+
+Legacy [per-printer JSON declarations](../examples/kobra-s1.json) are imported into persistent state on startup. Removing an imported entry from JSON preserves its saved identity and protections. Remove the deployment entry and restart before changing that printer through the CLI; conflicting declarations fail instead of overwriting saved state. Disabling the shared printer configuration while printer records remain is refused. There is no automatic decommission/delete operation.
 
 ## Configuration and identity
 
@@ -11,7 +30,7 @@ This feature was implemented in the Synaptex checkout. Deployment lives separate
 - Use the existing local DNS domain, without a trailing dot. Do not deploy `replace.invalid` or invent a new domain.
 - Define printers by unique name and unicast MAC. A UUID and the first free managed IPv4 are retained by MAC. The reservation, hostname, firewall and status derive from that record. `3d-printer` is a separate device type, with general `Isolated` policy; capabilities do not grant egress.
 - `printing_clients` and `administration_clients` accept explicit IPv4 CIDRs. The owner designated LAN `10.40.33.0/24`; settings stay separate so administration can be narrowed later. Empty lists deny access. No IPv6 clients/AAAA records are offered while printer IPv6 is disabled.
-- Disabling the configuration or removing a persisted printer without decommissioning is refused. Old protections remain on a normal daemon exit. Decommission with the printer disconnected; reconcile DB identity/allocation, Kea, DNS, and owned rules deliberately. There is no automatic delete/release API for isolated printers.
+- Disabling the shared configuration while printers remain is refused. Removing a legacy JSON declaration preserves its state-owned printer. Old protections remain on a normal daemon exit. Decommission with the printer disconnected; reconcile DB identity/allocation/settings, Kea, DNS, and owned rules deliberately. There is no automatic delete/release API for isolated printers.
 
 ## Effective policy
 
@@ -39,7 +58,7 @@ The daemon installs its tables at startup and reports a missing/changed table in
 
 ## DHCP, DNS and status
 
-Kea receives each reservation with the printer hostname. All managed reservations resynchronize when its hook command channel reconnects. The hook's new `reservation-get` command lets status confirm the actual in-memory reservation, rather than equating a DB row with successful application. This confirms a reservation, not a lease or current connectivity.
+Kea receives each reservation with the printer hostname. All managed reservations resynchronize when its hook command channel reconnects; printer resync first reconciles saved policy and exports successfully, under the same mutation lock as registration. The hook's new `reservation-get` command lets status confirm the actual in-memory reservation, rather than equating a DB row with successful application. This confirms a reservation, not a lease or current connectivity.
 
 The daemon atomically exports `/run/synaptex-router/printers.hosts` as:
 
